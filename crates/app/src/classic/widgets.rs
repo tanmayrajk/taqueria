@@ -993,6 +993,8 @@ impl Sheet {
                 .px_3()
                 .rounded(radius::LG)
                 .bg(t.surface3)
+                .border_1()
+                .border_color(t.border)
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1001,45 +1003,41 @@ impl Sheet {
                 .when_some(icon_name, |d, n| d.child(icon(n, 16., t.text_tertiary)))
                 .child(div().flex_1().child(Input::new(&input)))
         };
+        const COLS: usize = 4;
+        const ROW_H: f32 = 100.;
+        let visible_rows = ((ui::zoom::viewport(window).height - 240.) / ROW_H).floor().clamp(1., 3.) as usize;
+        let grid_h = px(ROW_H * visible_rows as f32);
+        let tile = || div().w(gpui_kit::relative(1. / COLS as f32)).h(px(ROW_H))
+            .px_1().flex().flex_col().items_center().justify_center().gap_1();
         let searching = !filter.is_empty();
         let grid_loading = shown.is_none();
         let grid: AnyElement = match &shown {
-            None => crate::classic::widgets::slow_skeleton("share-skel", window, cx, |cx| {
-                div()
-                    .h(px(240.))
-                    .px_3()
-                    .py_3()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .children((0..8).map(|_| div().w(px(94.)).py_2().flex().flex_col().items_center().gap_1().child(skeleton(cx).size(px(64.)).rounded(radius::FULL)).child(skeleton(cx).w(px(56.)).h(px(10.)))))
-                    .into_any_element()
-            }),
-            Some(list) if list.is_empty() && searching => div().h(px(240.)).flex().items_center().justify_center().type_style(Type::Body).text_color(t.text_secondary).child("No one found").into_any_element(),
-            Some(list) if list.is_empty() => div().h(px(240.)).flex().items_center().justify_center().child(self.empty_or_error("send", "No conversations", "Start a chat first.", cx)).into_any_element(),
+            None => div().h(grid_h).children((0..visible_rows).map(|row| {
+                div().w_full().flex().flex_row().children((0..COLS).map(|col| {
+                    let i = (row * COLS + col) as u64;
+                    tile()
+                        .child(loading_skeleton(ElementId::NamedInteger("share-face-skel".into(), i), window, cx).size(px(64.)).rounded(radius::FULL))
+                        .child(loading_skeleton(ElementId::NamedInteger("share-name-skel".into(), i), window, cx).w(px(56.)).h(px(10.)))
+                }))
+            })).into_any_element(),
+            Some(list) if list.is_empty() && searching => div().h(grid_h).flex().items_center().justify_center().type_style(Type::Body).text_color(t.text_secondary).child("No one found").into_any_element(),
+            Some(list) if list.is_empty() => div().h(grid_h).flex().items_center().justify_center().child(self.empty_or_error("send", "No conversations", "Start a chat first.", cx)).into_any_element(),
             Some(list) => div()
                 .id("share-grid")
-                .max_h(px(360.))
+                .max_h(grid_h)
                 .overflow_y_scroll()
-                .px_3()
-                .py_3()
                 .flex()
-                .flex_row()
-                .flex_wrap()
-                .children(list.iter().map(|th| {
+                .flex_col()
+                .children(list.chunks(COLS).map(|row| div().w_full().flex().flex_row().flex_shrink_0().children(row.iter().map(|th| {
                     let u = crate::classic::data::user(cx, th.user).clone();
                     let quick = post.is_none().then(|| th.clone());
                     let (id, picked) = (th.id, if quick.is_some() { quick_send::is_picked(th, cx) } else { self.share_pick.contains(&th.id) });
-                    let name = if quick.is_some() { crate::classic::messages::thread_name(cx, th) } else { th.title.clone().unwrap_or_else(|| u.name.to_string()) };
-                    let face = if quick.is_some() && th.members.len() > 1 { crate::classic::messages::group_face(th, 64., t.surface2, window, cx) } else { user_avatar(&u, 64., window, cx) };
-                    div()
+                    let name = crate::classic::messages::thread_name(cx, th);
+                    let face = if th.members.len() > 1 { crate::classic::messages::group_face(th, 64., t.surface2, window, cx) } else { user_avatar(&u, 64., window, cx) };
+                    tile()
                         .id(ElementId::NamedInteger("share-to".into(), id))
-                        .w(px(94.))
-                        .py_2()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_1()
+                        .rounded(radius::LG)
+                        .hover(|s| s.bg(t.surface4))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(th) = &quick {
@@ -1057,7 +1055,7 @@ impl Sheet {
                             }),
                         )
                         .child(div().w_full().text_center().type_style(Type::Caption).text_color(t.text).truncate().child(name))
-                }))
+                }))))
                 .into_any_element(),
         };
         let grid = ui::ink::feel::reveal("share-reveal", if grid_loading { 0 } else { 1 }, grid, window, cx);
@@ -1066,7 +1064,7 @@ impl Sheet {
             .flex()
             .flex_col()
             .child(div().px_3().pt_3().child(field(query, Some("search"))))
-            .child(grid)
+            .child(div().px_3().py_2().child(grid))
             .child(div().h(px(1.)).bg(t.border));
         let Some(post) = post else {
             return body
@@ -1112,17 +1110,18 @@ impl Sheet {
                     .flex()
                     .flex_row()
                     .child(
-                        div()
-                            .id("share-copy")
-                            .w(px(80.))
+                        Pressable::new("share-copy")
+                            .radius(radius::LG)
+                            .fill(t.surface3)
+                            .h(px(40.))
+                            .px_3()
                             .flex()
-                            .flex_col()
+                            .flex_row()
                             .items_center()
-                            .gap_1()
-                            .cursor_pointer()
+                            .gap_2()
                             .on_click(cx.listener(move |this, _, _, cx| this.copy_link(&p2, cx)))
-                            .child(div().size(px(52.)).rounded(radius::FULL).bg(t.surface3).flex().items_center().justify_center().child(icon("copy", 22., t.text)))
-                            .child(div().type_style(Type::Caption).text_color(t.text).child("Copy link")),
+                            .child(icon("copy", 18., t.text))
+                            .child(div().type_style(Type::BodyStrong).text_color(t.text).child("Copy link")),
                     )
                     .into_any_element()
             })

@@ -293,6 +293,11 @@ pub fn middle_click_autoscroll() -> bool {
     decode_bool(&read(), "middle_click_autoscroll", true)
 }
 
+/// Round the outer left corners of the photo/reel in the post view dialog (default on).
+pub fn rounded_post_media() -> bool {
+    decode_bool(&read(), "rounded_post_media", true)
+}
+
 #[test]
 fn double_click_reaction_falls_back_to_first_toolbar_emoji() {
     let default = serde_json::json!({});
@@ -315,17 +320,20 @@ fn message_gesture_settings_default_to_on() {
     assert!(decode_bool(&empty, "double_click_unlike", true));
     assert!(decode_bool(&empty, "middle_click_reply", true));
     assert!(decode_bool(&empty, "middle_click_autoscroll", true));
+    assert!(decode_bool(&empty, "rounded_post_media", true));
 
     let saved = serde_json::json!({
         "double_click_like": false,
         "double_click_unlike": false,
         "middle_click_reply": false,
-        "middle_click_autoscroll": false
+        "middle_click_autoscroll": false,
+        "rounded_post_media": false
     });
     assert!(!decode_bool(&saved, "double_click_like", true));
     assert!(!decode_bool(&saved, "double_click_unlike", true));
     assert!(!decode_bool(&saved, "middle_click_reply", true));
     assert!(!decode_bool(&saved, "middle_click_autoscroll", true));
+    assert!(!decode_bool(&saved, "rounded_post_media", true));
 }
 
 /// Your call devices: browser device ids for "mic", "cam", "speaker" (missing: Windows' default).

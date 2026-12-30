@@ -87,6 +87,11 @@ impl Photo {
         self.radius = [r; 4];
         self
     }
+
+    pub fn corners(mut self, r: [Pixels; 4]) -> Self {
+        self.radius = r;
+        self
+    }
 }
 
 impl RenderOnce for Photo {
@@ -236,7 +241,8 @@ pub struct Carousel {
     seeds: Vec<u64>,
     w: f32,
     h: f32,
-    radius: Pixels,
+    /// Corner radii: top-left, top-right, bottom-right, bottom-left.
+    radius: [Pixels; 4],
     /// Dots' top edge relative to the image; light dots sit on the photo itself.
     dots_y: f32,
     light: bool,
@@ -249,7 +255,7 @@ pub fn carousel(id: impl Into<ElementId>, p: &mock::Post, w: f32, h: f32) -> Car
     let seeds = std::iter::once(p.image_seed).chain(p.slides.iter().copied()).collect();
     // Same key in the feed and the post dialog: opening the post keeps the video playing.
     let video = p.video.clone().filter(|_| p.slides.is_empty()).map(|url| (format!("post-{}", p.id), url));
-    Carousel { id: id.into(), seeds, w, h, radius: px(0.), dots_y: h - 20., light: true, video, autoplay: false }
+    Carousel { id: id.into(), seeds, w, h, radius: [px(0.); 4], dots_y: h - 20., light: true, video, autoplay: false }
 }
 
 /// A video: its still until frames arrive, then the playing frame; click plays / pauses.
@@ -261,13 +267,14 @@ pub struct VideoView {
     seed: u64,
     w: f32,
     h: f32,
-    radius: Pixels,
+    /// Corner radii: top-left, top-right, bottom-right, bottom-left.
+    radius: [Pixels; 4],
     /// In the feed: plays when it's the most visible video, pauses when scrolled away.
     autoplay: bool,
 }
 
 pub fn video_view(id: impl Into<ElementId>, key: String, url: String, seed: u64, w: f32, h: f32) -> VideoView {
-    VideoView { id: id.into(), key, url, seed, w, h, radius: px(0.), autoplay: false }
+    VideoView { id: id.into(), key, url, seed, w, h, radius: [px(0.); 4], autoplay: false }
 }
 
 impl VideoView {
@@ -277,6 +284,11 @@ impl VideoView {
     }
 
     pub fn radius(mut self, r: Pixels) -> Self {
+        self.radius = [r; 4];
+        self
+    }
+
+    pub fn corners(mut self, r: [Pixels; 4]) -> Self {
         self.radius = r;
         self
     }
@@ -387,8 +399,19 @@ impl RenderOnce for VideoView {
                 }
             })
             .child(match frame {
-                Some(im) => img(gpui_kit::ImageSource::Render(im)).w(px(w)).h(px(h)).rounded(r).object_fit(gpui_kit::ObjectFit::Cover).into_any_element(),
-                None => photo(ElementId::Name(format!("{}-still", self.key).into()), self.seed, w, h).radius(r).into_any_element(),
+                Some(im) => {
+                    let [tl, tr, br, bl] = r;
+                    img(gpui_kit::ImageSource::Render(im))
+                        .w(px(w))
+                        .h(px(h))
+                        .rounded_tl(tl)
+                        .rounded_tr(tr)
+                        .rounded_br(br)
+                        .rounded_bl(bl)
+                        .object_fit(gpui_kit::ObjectFit::Cover)
+                        .into_any_element()
+                }
+                None => photo(ElementId::Name(format!("{}-still", self.key).into()), self.seed, w, h).corners(r).into_any_element(),
             })
             .when(!playing, |d| {
                 d.child(
@@ -404,6 +427,10 @@ impl RenderOnce for VideoView {
 
 impl Carousel {
     pub fn radius(mut self, r: Pixels) -> Self {
+        self.radius = [r; 4];
+        self
+    }
+    pub fn corners(mut self, r: [Pixels; 4]) -> Self {
         self.radius = r;
         self
     }
@@ -419,7 +446,7 @@ impl RenderOnce for Carousel {
         let (w, h, r) = (self.w, self.h, self.radius);
         if n < 2 {
             if let Some((key, url)) = self.video {
-                return video_view(self.id, key, url, self.seeds[0], w, h).radius(r).autoplay(self.autoplay).into_any_element();
+                return video_view(self.id, key, url, self.seeds[0], w, h).corners(r).autoplay(self.autoplay).into_any_element();
             }
             let seed = self.seeds[0];
             let (rect, tracker) = crate::classic::media_view::track(ElementId::NamedInteger("photo-rect".into(), seed), window, cx);
@@ -432,7 +459,7 @@ impl RenderOnce for Carousel {
                     let open = crate::classic::media_view::MediaOpen { key: format!("photo-{seed}"), seed, ratio: w / h, video: None, origin, preview: None };
                     crate::classic::media_view::click(cx, e.click_count(), open);
                 })
-                .child(photo(ElementId::Name("carousel-photo".into()), seed, w, h).radius(r))
+                .child(photo(ElementId::Name("carousel-photo".into()), seed, w, h).corners(r))
                 .child(tracker)
                 .into_any_element();
         }
@@ -496,7 +523,7 @@ impl RenderOnce for Carousel {
                 div().absolute().inset_0().overflow_hidden().children(
                     // Only slides on screen mid-transition are drawn.
                     self.seeds.iter().enumerate().filter(|(i, _)| (*i as f32 - x).abs() < 1.).map(|(i, &seed)| {
-                        div().absolute().top_0().left(px((i as f32 - x) * w)).child(photo(ElementId::NamedInteger("slide".into(), i as u64), seed, w, h).radius(r))
+                        div().absolute().top_0().left(px((i as f32 - x) * w)).child(photo(ElementId::NamedInteger("slide".into(), i as u64), seed, w, h).corners(r))
                     }),
                 ),
             )

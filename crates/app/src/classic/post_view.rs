@@ -696,8 +696,11 @@ impl Render for PostView {
                     ),
             );
 
+        let rounded_media = crate::classic::settings::rounded_post_media();
         let r_outer = if ink { px(16.) } else { radius::MD };
         let r_inner = if ink { px(15.) } else { radius::MD };
+        let media_outer_r = if rounded_media { r_outer } else { px(0.) };
+        let media_r = if rounded_media { r_inner } else { px(0.) };
         let panel = div()
             .w(px(PANEL_W))
             .h(px(h))
@@ -765,7 +768,10 @@ impl Render for PostView {
                         .flex()
                         .flex_row()
                         .overflow_hidden()
-                        .rounded(r_outer)
+                        .rounded_tl(media_outer_r)
+                        .rounded_bl(media_outer_r)
+                        .rounded_tr(r_outer)
+                        .rounded_br(r_outer)
                         .when(!ink, |d| d.shadow(t.e3()))
                         .when(ink, |d| d.border_1().border_color(ui::ink::ink().edge).shadow(ui::ink::shadow_lg()))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -774,8 +780,8 @@ impl Render for PostView {
                                 .id("pv-media")
                                 .w(px(media_w))
                                 .h(px(h))
-                                .rounded_tl(r_inner)
-                                .rounded_bl(r_inner)
+                                .rounded_tl(media_r)
+                                .rounded_bl(media_r)
                                 .overflow_hidden()
                                 .bg(gpui_kit::black())
                                 .on_mouse_down(MouseButton::Right, {
@@ -787,7 +793,7 @@ impl Render for PostView {
                                         this.toggle_like(true, cx);
                                     }
                                 }))
-                                .child(carousel(ElementId::NamedInteger("pv-img".into(), p.id), &p, media_w, h)),
+                                .child(carousel(ElementId::NamedInteger("pv-img".into(), p.id), &p, media_w, h).corners([media_r, px(0.), px(0.), media_r])),
                         )
                         .child(panel),
                 ),

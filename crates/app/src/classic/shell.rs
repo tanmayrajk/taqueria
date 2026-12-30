@@ -2144,6 +2144,13 @@ impl AppView {
                 ).child(div().type_style(Type::Callout).text_color(t.text_secondary).child(if look.accent == ui::Accent::Windows { "Windows: follows your system accent".to_owned() } else { look.accent.label().to_owned() })),
             )
             .child(row("set-interface", "Interface: classic", "Switch to the new taqueria. You can come back any time").on_click(cx.listener(|_, _, _, cx| crate::switch_interface(crate::settings::Interface::New, cx))))
+            .child({
+                let on = crate::classic::settings::rounded_post_media();
+                row("set-round-media", "Rounded post & reel corners", if on { "On: outer left corners of photos and reels are rounded" } else { "Off: outer left corners of photos and reels stay square" }).on_click(cx.listener(move |_, _, _, cx| {
+                    crate::classic::settings::set("rounded_post_media", !on);
+                    cx.notify();
+                }))
+            })
             )
             .child(div().type_style(Type::Micro).text_color(t.text_tertiary).mt_4().child("MESSAGES"))
             .map(|d| {

@@ -117,6 +117,15 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
             let reduced = motion::reduced_motion();
             vec![
                 card(super::appearance_rows(window, cx)),
+                group("Media"),
+                card(vec![row(
+                    "Rounded post & reel corners",
+                    "Round the outer left corners of photos and reels in the viewer.",
+                    switch("set-round-media", crate::classic::settings::rounded_post_media(), |on, _, cx| {
+                        crate::classic::settings::set("rounded_post_media", on);
+                        cx.refresh_windows();
+                    }, window, cx),
+                )]),
                 group("Motion"),
                 card(vec![row(
                     "Reduce motion",

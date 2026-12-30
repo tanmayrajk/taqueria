@@ -101,7 +101,7 @@ impl RenderOnce for Photo {
         let key = ImageKey::new(self.seed, self.w, self.h, window.scale_factor() * ui::zoom::zoom());
         let image = images::get(key, cx);
         let ready = image.is_some();
-        let fade = window.use_keyed_state(self.id.clone(), cx, |_, _| Animated::fade(if ready { 1.0 } else { 0.0 }, Spring::QUICK));
+        let fade = window.use_keyed_state(self.id.clone(), cx, |_, _| Animated::fade(if ready { 1.0 } else { 0.0 }, Spring::SMOOTH));
         let (moving, opacity) = fade.update(cx, |a, _| {
             if ready {
                 a.animate_to(1.0);
@@ -381,6 +381,22 @@ impl RenderOnce for VideoView {
                             .child(bar_tracker),
                     ),
             );
+        let has_frame = frame.is_some();
+        let frame_layer = frame.map(|im| {
+            let [tl, tr, br, bl] = r;
+            img(gpui_kit::ImageSource::Render(im))
+                .absolute()
+                .inset_0()
+                .w(px(w))
+                .h(px(h))
+                .rounded_tl(tl)
+                .rounded_tr(tr)
+                .rounded_br(br)
+                .rounded_bl(bl)
+                .object_fit(gpui_kit::ObjectFit::Cover)
+                .into_any_element()
+        });
+        let play_opacity = spring_to(ElementId::Name(format!("{}-play-o", self.key).into()), if playing { 0. } else { 1. }, if playing { 0. } else { 1. }, Spring::SMOOTH, false, window, cx);
         div()
             .id(self.id.clone())
             .relative()
@@ -399,24 +415,22 @@ impl RenderOnce for VideoView {
                     cx.refresh_windows();
                 }
             })
-            .child(match frame {
-                Some(im) => {
-                    let [tl, tr, br, bl] = r;
-                    img(gpui_kit::ImageSource::Render(im))
-                        .w(px(w))
-                        .h(px(h))
-                        .rounded_tl(tl)
-                        .rounded_tr(tr)
-                        .rounded_br(br)
-                        .rounded_bl(bl)
-                        .object_fit(gpui_kit::ObjectFit::Cover)
-                        .into_any_element()
-                }
-                None => photo(ElementId::Name(format!("{}-still", self.key).into()), self.seed, w, h).corners(r).into_any_element(),
-            })
-            .when(!playing, |d| {
+            // Keep the still underneath while the first decoded video frame fades in smoothly.
+            .child(photo(ElementId::Name(format!("{}-still", self.key).into()), self.seed, w, h).corners(r))
+            .child(
+                ui::ink::feel::crossfade(
+                    ElementId::Name(format!("{}-frame-in", self.key).into()),
+                    if has_frame { 1 } else { 0 },
+                    frame_layer.unwrap_or_else(|| div().into_any_element()),
+                    window,
+                    cx,
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .when(play_opacity > 0.01, |d| {
                 d.child(
-                    div().absolute().inset_0().flex().items_center().justify_center().child(
+                    div().absolute().inset_0().opacity(play_opacity).flex().items_center().justify_center().child(
                         div().size(px(52.)).rounded(radius::FULL).bg(hsla(0., 0., 0., 0.45)).flex().items_center().justify_center().child(ui::icon("play", 24., gpui_kit::white())),
                     ),
                 )

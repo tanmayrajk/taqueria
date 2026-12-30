@@ -285,12 +285,11 @@ fn play_file(
     );
     let player = &pipeline.0;
     let bus = player.bus().ok_or("Missing playback bus")?;
-    if let Some((width, height, on_frame)) = video {
+    if let Some((_width, _height, on_frame)) = video {
+        // Leave width/height unconstrained so playbin's videoscale never pads black side bars
+        // onto portrait videos; callers fit frames on the GPU with ObjectFit.
         let caps = gst::Caps::builder("video/x-raw")
             .field("format", "BGRA")
-            .field("width", width as i32)
-            .field("height", height as i32)
-            .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
             .build();
         let sink = gst_app::AppSink::builder()
             .caps(&caps)
@@ -300,7 +299,7 @@ fn play_file(
         let capture = {
             let shared = shared.clone();
             Arc::new(move |sample| {
-                if let Some(pixels) = frame_pixels(sample, width, height) {
+                if let Some((width, height, pixels)) = frame_pixels(sample) {
                     let mut frame = shared.frame.lock().unwrap();
                     let seq = shared.sequence.load(Relaxed) + 1;
                     *frame = Some(Frame {
@@ -401,14 +400,12 @@ fn play_file(
     Ok(())
 }
 
-fn frame_pixels(sample: gst::Sample, width: u32, height: u32) -> Option<Vec<u8>> {
+fn frame_pixels(sample: gst::Sample) -> Option<(u32, u32, Vec<u8>)> {
     use gst_video::prelude::*;
     let info = gst_video::VideoInfo::from_caps(sample.caps()?).ok()?;
     let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(sample.buffer()?, &info).ok()?;
-    if info.width() != width
-        || info.height() != height
-        || info.format() != gst_video::VideoFormat::Bgra
-    {
+    let (width, height) = (info.width(), info.height());
+    if width == 0 || height == 0 || info.format() != gst_video::VideoFormat::Bgra {
         return None;
     }
     let stride = usize::try_from(*frame.plane_stride().first()?).ok()?;
@@ -421,7 +418,7 @@ fn frame_pixels(sample: gst::Sample, width: u32, height: u32) -> Option<Vec<u8>>
     for row in 0..height as usize {
         pixels.extend_from_slice(&plane[row * stride..row * stride + row_bytes]);
     }
-    Some(pixels)
+    Some((width, height, pixels))
 }
 
 #[cfg(test)]

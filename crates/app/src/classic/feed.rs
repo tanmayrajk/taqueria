@@ -508,14 +508,26 @@ impl FeedView {
         }
         // List items size to content; center the column explicitly.
         let item = match ix {
-            // Stories still loading: skeleton bubbles at the tray's size, so posts don't jump later.
-            0 if !self.stories_loaded => tray_skeleton(cx).into_any_element(),
-            // No stories right now: Instagram shows no tray, not an empty row.
-            0 if self.stories.is_empty() => return div().h(px(24.)).into_any_element(),
-            0 => self.story_tray(window, cx).into_any_element(),
+            0 => {
+                let tray_key = if !self.stories_loaded {
+                    0
+                } else if self.stories.is_empty() {
+                    2
+                } else {
+                    1
+                };
+                let tray_el: AnyElement = if !self.stories_loaded {
+                    tray_skeleton(window, cx).into_any_element()
+                } else if self.stories.is_empty() {
+                    div().h(px(24.)).into_any_element()
+                } else {
+                    self.story_tray(window, cx).into_any_element()
+                };
+                ui::ink::feel::reveal("feed-tray-reveal", tray_key, tray_el, window, cx).into_any_element()
+            }
             _ if ix > self.posts.len() => {
                 self.load_more(cx);
-                feed_skeleton_row(cx).into_any_element()
+                feed_skeleton_row(window, cx).into_any_element()
             }
             _ => {
                 // Ask for the next page a few posts before the end.
@@ -1058,7 +1070,8 @@ impl Render for FeedView {
 }
 
 /// Story tray placeholder with the tray's own box (margins plus the 124 px strip).
-fn tray_skeleton(cx: &App) -> impl IntoElement {
+fn tray_skeleton(window: &mut Window, cx: &mut App) -> impl IntoElement {
+    let ink = ui::ink::theme::hosting();
     div()
         .w(px(column() + 32.))
         .mt_4()
@@ -1069,27 +1082,46 @@ fn tray_skeleton(cx: &App) -> impl IntoElement {
         .flex_row()
         .justify_center()
         .gap_3()
-        .children((0..5).map(|_| skeleton(cx).size(px(story_ring())).rounded(radius::FULL)))
+        .children((0..5u64).map(|k| {
+            if ink {
+                ui::ink::skeleton(ElementId::NamedInteger("tray-skel".into(), k), window, cx).size(px(story_ring())).rounded(radius::FULL).into_any_element()
+            } else {
+                skeleton(cx).size(px(story_ring())).rounded(radius::FULL).into_any_element()
+            }
+        }))
 }
 
 /// Loading row under the last post while the next page is fetched.
-fn feed_skeleton_row(cx: &App) -> impl IntoElement {
+fn feed_skeleton_row(window: &mut Window, cx: &mut App) -> impl IntoElement {
+    let ink = ui::ink::theme::hosting();
+    let av = if ink {
+        ui::ink::skeleton("feed-skel-av", window, cx).size(px(32.)).rounded(radius::FULL).into_any_element()
+    } else {
+        skeleton(cx).size(px(32.)).rounded(radius::FULL).into_any_element()
+    };
+    let l1 = if ink {
+        ui::ink::skeleton("feed-skel-l1", window, cx).w(px(140.)).h(px(12.)).into_any_element()
+    } else {
+        skeleton(cx).w(px(140.)).h(px(12.)).into_any_element()
+    };
+    let l2 = if ink {
+        ui::ink::skeleton("feed-skel-l2", window, cx).w(px(90.)).h(px(10.)).into_any_element()
+    } else {
+        skeleton(cx).w(px(90.)).h(px(10.)).into_any_element()
+    };
+    let block = if ink {
+        ui::ink::skeleton("feed-skel-block", window, cx).w(px(column())).h(px(120.)).rounded(radius::SM).into_any_element()
+    } else {
+        skeleton(cx).w(px(column())).h(px(120.)).rounded(radius::SM).into_any_element()
+    };
     div()
         .w(px(column()))
         .pb(px(20.))
         .flex()
         .flex_col()
         .gap_3()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .child(skeleton(cx).size(px(32.)).rounded(radius::FULL))
-                .child(div().flex().flex_col().gap_2().child(skeleton(cx).w(px(140.)).h(px(12.))).child(skeleton(cx).w(px(90.)).h(px(10.)))),
-        )
-        .child(skeleton(cx).w(px(column())).h(px(120.)).rounded(radius::SM))
+        .child(div().flex().flex_row().items_center().gap_3().child(av).child(div().flex().flex_col().gap_2().child(l1).child(l2)))
+        .child(block)
 }
 
 impl FeedView {

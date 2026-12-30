@@ -243,8 +243,9 @@ impl MessagesView {
 
     fn ink_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let i = ink();
-        let Some(_) = self.threads.as_ref() else {
-            return div()
+        let loading_threads = self.threads.is_none();
+        let inbox_content: AnyElement = if loading_threads {
+            div()
                 .px(px(6.))
                 .flex()
                 .flex_col()
@@ -258,25 +259,26 @@ impl MessagesView {
                         .child(ui::ink::skeleton(ElementId::NamedInteger("inbox-skel-a".into(), k), window, cx).size(px(AVATAR)).rounded(px(radius::FULL)))
                         .child(div().flex_1().flex().flex_col().gap(px(8.)).child(ui::ink::skeleton(ElementId::NamedInteger("inbox-skel-b".into(), k), window, cx).h(px(10.)).w(px(120.))).child(ui::ink::skeleton(ElementId::NamedInteger("inbox-skel-c".into(), k), window, cx).h(px(9.)).w(px(180.))))
                 }))
-                .into_any_element();
-        };
-        if self.inbox_filter.is_empty() {
+                .into_any_element()
+        } else if self.inbox_filter.is_empty() {
             let state = self.inbox.clone();
-            return div().relative().size_full().child(list(state.clone(), cx.processor(|this, ix, window, cx| this.ink_inbox_row(ix, window, cx))).size_full()).child(gpui_kit::base::Scrollbar::vertical(&state)).into_any_element();
-        }
-        // Searching covers every chat: keep loading pages while there are more.
-        self.load_older(cx);
-        let hits = self.inbox_hits(cx);
-        let more = self.inbox_next.is_some();
-        let rows: Vec<AnyElement> = hits.iter().map(|&ix| self.ink_inbox_row(ix, window, cx)).collect();
-        let empty = rows.is_empty();
-        div()
-            .id("inbox-hits")
-            .size_full()
-            .overflow_y_scroll()
-            .children(rows)
-            .when(empty, |d| d.child(div().py(px(32.)).flex().justify_center().ink(T::Body).text_color(i.text3).child(if more { "Looking through older chats…" } else { "No chats match" })))
-            .into_any_element()
+            div().relative().size_full().child(list(state.clone(), cx.processor(|this, ix, window, cx| this.ink_inbox_row(ix, window, cx))).size_full()).child(gpui_kit::base::Scrollbar::vertical(&state)).into_any_element()
+        } else {
+            // Searching covers every chat: keep loading pages while there are more.
+            self.load_older(cx);
+            let hits = self.inbox_hits(cx);
+            let more = self.inbox_next.is_some();
+            let rows: Vec<AnyElement> = hits.iter().map(|&ix| self.ink_inbox_row(ix, window, cx)).collect();
+            let empty = rows.is_empty();
+            div()
+                .id("inbox-hits")
+                .size_full()
+                .overflow_y_scroll()
+                .children(rows)
+                .when(empty, |d| d.child(div().py(px(32.)).flex().justify_center().ink(T::Body).text_color(i.text3).child(if more { "Looking through older chats…" } else { "No chats match" })))
+                .into_any_element()
+        };
+        feel::reveal("ink-inbox-reveal", if loading_threads { 0 } else { 1 }, inbox_content, window, cx).size_full().into_any_element()
     }
 
     /// One chat: avatar 46 (story ring, online dot), name and time on the first line, the preview
@@ -516,6 +518,7 @@ impl MessagesView {
                     .into_any_element(),
             );
         }
+        let req_loading = list.is_none();
         match list {
             None => {
                 for k in 0..6u64 {
@@ -559,7 +562,7 @@ impl MessagesView {
             .flex()
             .flex_col()
             .child(header)
-            .child(div().id("ink-requests").flex_1().min_h_0().overflow_y_scroll().pb(px(12.)).children(body))
+            .child(feel::reveal(("ink-req-reveal", hidden as u64), if req_loading { 0 } else { 1 }, div().id("ink-requests").size_full().overflow_y_scroll().pb(px(12.)).children(body), window, cx).flex_1().min_h_0())
             .into_any_element()
     }
 
@@ -728,8 +731,9 @@ impl MessagesView {
     fn ink_body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let i = ink();
         let p = self.pane.as_ref().expect("pane");
+        let body_key = if p.loading { 0 } else { p.thread.id };
         if p.loading {
-            return div()
+            let skel = div()
                 .size_full()
                 .p(px(16.))
                 .flex()
@@ -739,8 +743,8 @@ impl MessagesView {
                 .children((0..6u64).map(|k| {
                     let mine = k % 3 == 1;
                     div().flex().when(mine, |d| d.justify_end()).child(ui::ink::skeleton(ElementId::NamedInteger("msg-skel".into(), k), window, cx).h(px(36.)).w(px(120. + (k * 37 % 140) as f32)).rounded(px(radius::R16)))
-                }))
-                .into_any_element();
+                }));
+            return feel::reveal("ink-chat-reveal", 0, skel, window, cx).size_full().into_any_element();
         }
         let state = p.list.clone();
         let (unread, jump) = (p.unread, p.pill.value().max(p.jump_down_visibility()));
@@ -767,7 +771,7 @@ impl MessagesView {
         if pill_o > 0. {
             window.request_animation_frame();
         }
-        div()
+        let content = div()
             .size_full()
             .relative()
             // Breathing room above the composer for the newest message.
@@ -815,8 +819,8 @@ impl MessagesView {
                                 .child(glyph("chevron-down", 18.).text_color(i.text)),
                         ),
                 )
-            })
-            .into_any_element()
+            });
+        feel::reveal("ink-chat-reveal", body_key, content, window, cx).size_full().into_any_element()
     }
 
     /// The docked composer: a bar across the chat, the field in a well (radius 20, 40 to 224 then

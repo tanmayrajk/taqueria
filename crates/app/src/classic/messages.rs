@@ -3082,6 +3082,7 @@ impl MessagesView {
                 .child(label)
         };
         let tabs = div().flex().flex_row().gap_1().child(tab("gif-tab", "GIFs", !g.stickers, false)).child(tab("sticker-tab", "Stickers", g.stickers, true));
+        let gif_loading = g.results.is_none();
         let grid: AnyElement = match &g.results {
             None => skel.unwrap_or_else(|| div().into_any_element()),
             Some(r) if r.is_empty() => match g.error.clone() {
@@ -3143,6 +3144,7 @@ impl MessagesView {
                 .into_any_element()
             },
         };
+        let grid = ui::ink::feel::reveal("classic-gif-reveal", if gif_loading { 0 } else { 1 }, grid, window, cx).flex_1().min_h_0();
         if ui::ink::theme::hosting() {
             // A fixed-size card that fades and rises 6 px once (no spring, no growing as results land).
             let i = ui::ink::ink();
@@ -5137,9 +5139,10 @@ impl MessagesView {
                 this.details = Some(!this.details_shown(window));
                 cx.notify();
             })));
+        let body_key = if loading { 0 } else { p.thread.id };
         let body: AnyElement = if loading {
             div()
-                .flex_1()
+                .size_full()
                 .p_4()
                 .flex()
                 .flex_col()
@@ -5213,8 +5216,7 @@ impl MessagesView {
                 )
             });
             div()
-                .flex_1()
-                .min_h_0()
+                .size_full()
                 .relative()
                 .child(list(list_state.clone(), cx.processor(|this, ix, window, cx| this.render_row(ix, window, cx))).size_full())
                 .child(gpui_kit::base::Scrollbar::vertical(&list_state))
@@ -5222,6 +5224,7 @@ impl MessagesView {
                 .children(down_el)
                 .into_any_element()
         };
+        let body = ui::ink::feel::reveal("classic-chat-reveal", body_key, body, window, cx).flex_1().min_h_0();
         let search = self.search_bar(window, cx);
         let pane_w = crate::classic::shell::content_w(window) - self.inbox_w - if self.details_shown(window) { 300. } else { 0. };
         let call = crate::classic::call::panel(p.thread.id, pane_w, false, window, cx);
@@ -5543,6 +5546,30 @@ impl MessagesView {
                 .collect()
         });
         let loading = self.request_threads.is_none();
+        let req_body: AnyElement = if loading {
+            crate::classic::widgets::slow_skeleton("requests-skel", window, cx, |cx| {
+                div()
+                    .children((0..6).map(|_| {
+                        div()
+                            .px_4()
+                            .py_2()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .child(ui::skeleton(cx).size(px(56.)).rounded(radius::FULL))
+                            .child(div().flex().flex_col().gap(px(6.)).child(ui::skeleton(cx).w(px(140.)).h(px(12.))).child(ui::skeleton(cx).w(px(200.)).h(px(10.))))
+                    }))
+                    .into_any_element()
+            })
+        } else if let Some(rows) = rows {
+            div().id("request-list").size_full().overflow_y_scroll().children(rows).into_any_element()
+        } else {
+            div().size_full().flex().items_center().justify_center().child(match self.request_err.clone() {
+                Some(why) => ui::error_state(why, crate::classic::widgets::retry(cx, |this, cx| this.show_requests(cx)), cx),
+                None => ui::empty_state("message-circle", "No message requests", "You don't have any message requests.", None, cx),
+            }).into_any_element()
+        };
         div()
             .size_full()
             .flex()
@@ -5562,30 +5589,7 @@ impl MessagesView {
                     })))
                     .child(div().type_style(Type::Title2).text_color(t.text).child("Message requests")),
             )
-            .when_some(rows, |d, rows| d.child(div().id("request-list").flex_1().overflow_y_scroll().children(rows)))
-            .when(loading, |d| {
-                d.child(crate::classic::widgets::slow_skeleton("requests-skel", window, cx, |cx| {
-                    div()
-                        .children((0..6).map(|_| {
-                            div()
-                                .px_4()
-                                .py_2()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_3()
-                                .child(ui::skeleton(cx).size(px(56.)).rounded(radius::FULL))
-                                .child(div().flex().flex_col().gap(px(6.)).child(ui::skeleton(cx).w(px(140.)).h(px(12.))).child(ui::skeleton(cx).w(px(200.)).h(px(10.))))
-                        }))
-                        .into_any_element()
-                }))
-            })
-            .when(self.request_threads.as_ref().is_some_and(|l| l.is_empty()), |d| {
-                d.child(div().flex_1().flex().items_center().justify_center().child(match self.request_err.clone() {
-                    Some(why) => ui::error_state(why, crate::classic::widgets::retry(cx, |this, cx| this.show_requests(cx)), cx),
-                    None => ui::empty_state("message-circle", "No message requests", "You don't have any message requests.", None, cx),
-                }))
-            })
+            .child(ui::ink::feel::reveal("classic-req-reveal", if loading { 0 } else { 1 }, req_body, window, cx).flex_1().min_h_0())
     }
 
     /// Conversation details beside the thread: who it is, a local Mute toggle, their profile.
@@ -6328,6 +6332,7 @@ impl MessagesView {
     fn render_classic(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx).clone();
         let inbox_list = self.inbox.clone();
+        let inbox_loading = self.threads.is_none();
         let inbox: AnyElement = match &self.threads {
             None => div()
                 .flex()
@@ -6375,6 +6380,7 @@ impl MessagesView {
                 .child(gpui_kit::base::Scrollbar::vertical(&inbox_list))
                 .into_any_element(),
         };
+        let inbox = ui::ink::feel::reveal("classic-inbox-reveal", if inbox_loading { 0 } else { 1 }, inbox, window, cx).size_full();
 
         let pane: AnyElement = if self.pane.is_some() {
             let appear = self.pane.as_ref().map_or(1.0, |p| p.appear.value());

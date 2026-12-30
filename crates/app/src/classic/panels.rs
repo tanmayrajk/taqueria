@@ -419,7 +419,7 @@ fn live_notifications(window: &mut Window, cx: &mut gpui_kit::App) -> gpui_kit::
     crate::classic::data::ensure_notifications(cx);
     let title = div().pt(px(24.)).pb(px(12.)).px(px(24.)).type_style(Type::Title1).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child("Notifications");
     let requests = follow_requests_section(window, cx);
-    let mut col = div().id("notifications").size_full().overflow_y_scroll().pb(px(16.)).child(title).children(requests);
+    let col = div().id("notifications").size_full().overflow_y_scroll().pb(px(16.)).child(title).children(requests);
     let Some(items) = cx.global::<Activity>().0.clone() else {
         let rows = crate::classic::widgets::slow_skeleton("notif-skel", window, cx, |cx| {
             div()
@@ -435,7 +435,7 @@ fn live_notifications(window: &mut Window, cx: &mut gpui_kit::App) -> gpui_kit::
                         .child(div().flex().flex_col().gap(px(6.)).child(ui::skeleton(cx).w(px(200.)).h(px(12.))).child(ui::skeleton(cx).w(px(120.)).h(px(10.))))
                 })).into_any_element()
         });
-        return col.child(rows).into_any_element();
+        return col.child(ui::ink::feel::reveal("classic-notif-reveal", 0, rows, window, cx)).into_any_element();
     };
     if items.is_empty() {
         let body = match cx.global::<Activity>().1.clone() {
@@ -449,8 +449,9 @@ fn live_notifications(window: &mut Window, cx: &mut gpui_kit::App) -> gpui_kit::
             ),
             None => ui::empty_state("bell", "No notifications yet", "Likes, comments and new followers show up here.", None, cx),
         };
-        return col.child(body).into_any_element();
+        return col.child(ui::ink::feel::reveal("classic-notif-reveal", 1, body, window, cx)).into_any_element();
     }
+    let mut rows_wrap = div().flex().flex_col();
     let now = mock::now();
     let bucket = |at: i64| match now - at {
         d if d < 86_400 => "Today",
@@ -463,7 +464,7 @@ fn live_notifications(window: &mut Window, cx: &mut gpui_kit::App) -> gpui_kit::
     for (i, a) in items.iter().enumerate() {
         let b = bucket(a.at);
         if b != current {
-            col = col.child(
+            rows_wrap = rows_wrap.child(
                 div()
                     .when(!current.is_empty(), |d| d.border_t_1().border_color(t.border_subtle))
                     .px(px(24.))
@@ -484,14 +485,14 @@ fn live_notifications(window: &mut Window, cx: &mut gpui_kit::App) -> gpui_kit::
             (None, Some(seed)) => Some(photo(ElementId::NamedInteger("live-notif-img".into(), i as u64), seed, 44., 44.).radius(radius::MD).into_any_element()),
             (None, None) => None,
         };
-        col = col.child(
+        rows_wrap = rows_wrap.child(
             notif_row(ElementId::NamedInteger("live-notif".into(), i as u64), a.user, a.post.clone(), a.story.clone())
                 .child(crate::classic::widgets::profile_link(ElementId::NamedInteger("live-notif-avatar".into(), i as u64), a.user, user_avatar(&u, 44., window, cx)))
                 .child(div().flex_1().min_w_0().type_style(Type::Body).text_color(t.text).child(emoji_text(text).bold_prefix(bold)))
                 .children(trailing),
         );
     }
-    col.into_any_element()
+    col.child(ui::ink::feel::reveal("classic-notif-reveal", 1, rows_wrap, window, cx)).into_any_element()
 }
 
 pub fn notifications(window: &mut Window, cx: &mut gpui_kit::App) -> gpui_kit::AnyElement {

@@ -370,6 +370,7 @@ impl ReelsView {
         let t = theme(cx).clone();
         // Slides in from the right (smooth), like an overlay panel.
         let a = crate::classic::widgets::enter(ElementId::NamedInteger("reel-c-in".into(), c.post.id), Spring::SMOOTH, window, cx);
+        let c_loading = c.list.is_none();
         let rows: Vec<gpui_kit::AnyElement> = match &c.list {
             None => vec![crate::classic::widgets::slow_skeleton("reel-c-skel", window, cx, |cx| {
                 div().children((0..6).map(|_| comment_skeleton(cx))).into_any_element()
@@ -465,7 +466,7 @@ impl ReelsView {
                         }))))
                         .child(div().type_style(Type::Headline).text_color(t.text).child("Comments")),
                 )
-                .child(div().id("reel-c-list").flex_1().min_h_0().overflow_y_scroll().children(rows))
+                .child(ui::ink::feel::reveal("reel-c-reveal", if c_loading { 0 } else { c.post.id.saturating_add(1) }, div().id("reel-c-list").size_full().overflow_y_scroll().children(rows), window, cx).flex_1().min_h_0())
                 .child(
                     div()
                         .p_3()
@@ -517,7 +518,7 @@ impl Render for ReelsView {
             } else {
                 ui::empty_state("clapperboard", "No reels to show", "", None, cx)
             };
-            return root.child(body).into_any_element();
+            return root.child(ui::ink::feel::reveal("reels-body-reveal", 0, body, window, cx)).into_any_element();
         };
         if self.comments.is_none() && !self.focus.is_focused(window) {
             window.focus(&self.focus, cx);
@@ -804,14 +805,20 @@ impl Render for ReelsView {
         };
         let panel = self.comments_panel(h, window, cx);
         root.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_end()
-                .gap_4()
-                .child(column)
-                .child(actions)
-                .children(panel),
+            ui::ink::feel::reveal(
+                "reels-body-reveal",
+                1,
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .gap_4()
+                    .child(column)
+                    .child(actions)
+                    .children(panel),
+                window,
+                cx,
+            ),
         )
         .child(
             div()
@@ -878,6 +885,19 @@ impl Render for ExploreView {
         let avail = crate::classic::shell::content_w(window) - 80.;
         let (cols, tile_w, tile_h, grid_w) = crate::classic::profile::grid_dims(avail, if avail.clamp(300., 1480.) >= 1100. { 4 } else { 3 }, 1480.);
         let posts = self.posts.clone();
+        let explore_loading = posts.is_empty() && self.loading;
+        let explore_body: gpui_kit::AnyElement = if posts.is_empty() {
+            if self.loading {
+                crate::classic::widgets::slow_skeleton("explore-skel", window, cx, |cx| crate::classic::profile::grid_skeleton(cols, tile_w, tile_h, cx))
+            } else if let Some(why) = self.error.clone() {
+                ui::error_state(why, crate::classic::widgets::retry(cx, |this, cx| this.load(false, cx)), cx)
+            } else {
+                ui::empty_state("search", "Nothing to explore", "Check back in a bit.", None, cx)
+            }
+        } else {
+            let grid = crate::classic::profile::post_grid_cols("explore", &posts, cols, tile_w, tile_h, window, cx);
+            div().flex().justify_center().child(grid).into_any_element()
+        };
         div()
             .id("explore")
             .size_full()
@@ -886,18 +906,7 @@ impl Render for ExploreView {
             .flex_col()
             .items_center()
             .child(div().w(px(grid_w)).pt(px(32.)).pb_4().type_style(Type::Title1).text_color(t.text).child("Explore"))
-            .child(if posts.is_empty() {
-                if self.loading {
-                    crate::classic::widgets::slow_skeleton("explore-skel", window, cx, |cx| crate::classic::profile::grid_skeleton(cols, tile_w, tile_h, cx))
-                } else if let Some(why) = self.error.clone() {
-                    ui::error_state(why, crate::classic::widgets::retry(cx, |this, cx| this.load(false, cx)), cx)
-                } else {
-                    ui::empty_state("search", "Nothing to explore", "Check back in a bit.", None, cx)
-                }
-            } else {
-                let grid = crate::classic::profile::post_grid_cols("explore", &posts, cols, tile_w, tile_h, window, cx);
-                crate::classic::widgets::fade_in("explore-grid", div().flex().justify_center().child(grid), window, cx)
-            })
+            .child(ui::ink::feel::reveal("explore-reveal", if explore_loading { 0 } else { 1 }, explore_body, window, cx))
             .when(!posts.is_empty(), |d| {
                 d.child(
                     div()

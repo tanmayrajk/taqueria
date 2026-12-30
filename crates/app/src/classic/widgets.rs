@@ -44,7 +44,7 @@ pub fn slow_skeleton(id: &'static str, window: &mut Window, cx: &mut App, build:
         motion::drive(window, true);
         return div().into_any_element();
     }
-    let p = enter(ElementId::NamedInteger(id.into(), 1), Spring::SNAPPY, window, cx);
+    let p = enter(ElementId::NamedInteger(id.into(), 1), Spring::SMOOTH, window, cx);
     div().w_full().opacity(p).child(build(cx)).into_any_element()
 }
 
@@ -56,10 +56,11 @@ pub fn retry<V: 'static>(cx: &Context<V>, f: impl Fn(&mut V, &mut Context<V>) + 
     }
 }
 
-/// Loaded content cross-fades in on a quick spring.
+/// Loaded content fades and rises softly into place on a smooth spring.
 pub fn fade_in(id: &'static str, content: impl IntoElement, window: &mut Window, cx: &mut App) -> AnyElement {
-    let p = enter(ElementId::NamedInteger(id.into(), 2), Spring::SNAPPY, window, cx);
-    div().w_full().opacity(p).child(content).into_any_element()
+    let p = enter(ElementId::NamedInteger(id.into(), 2), Spring::SMOOTH, window, cx);
+    let rise = if motion::reduced_motion() { 0. } else { 6. * (1. - p) };
+    div().relative().top(px(rise)).w_full().opacity(p).child(content).into_any_element()
 }
 
 /// Procedural photo with a skeleton underneath; fades in only if it wasn't ready on first paint.
@@ -830,6 +831,7 @@ impl Sheet {
                 .child(div().flex_1().child(Input::new(&input)))
         };
         let searching = !filter.is_empty();
+        let grid_loading = shown.is_none();
         let grid: AnyElement = match &shown {
             None => crate::classic::widgets::slow_skeleton("share-skel", window, cx, |cx| {
                 div()
@@ -887,6 +889,7 @@ impl Sheet {
                 }))
                 .into_any_element(),
         };
+        let grid = ui::ink::feel::reveal("share-reveal", if grid_loading { 0 } else { 1 }, grid, window, cx);
         let picked = !self.share_pick.is_empty();
         let body = div()
             .flex()
@@ -997,8 +1000,9 @@ impl Sheet {
 
     fn likers_body(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx).clone();
-        let Some(ids) = self.likers.clone() else {
-            return slow_skeleton("likers-skel", window, cx, |cx| {
+        let loading = self.likers.is_none();
+        let body: AnyElement = match self.likers.clone() {
+            None => slow_skeleton("likers-skel", window, cx, |cx| {
                 div()
                     .p_4()
                     .flex()
@@ -1010,45 +1014,44 @@ impl Sheet {
                         )
                     }))
                     .into_any_element()
-            });
+            }),
+            Some(ids) if ids.is_empty() => self.empty_or_error("heart", "No likes yet", "", cx),
+            Some(ids) => div()
+                .id("likers-scroll")
+                .max_h(px(360.))
+                .overflow_y_scroll()
+                .py_2()
+                .children(ids.into_iter().map(|id| {
+                    let u = crate::classic::data::user(cx, id).clone();
+                    let go = cx.listener(move |this, _, _, cx| {
+                        this.close(cx);
+                        crate::classic::shell::open_profile(cx, id);
+                    });
+                    div()
+                        .px_4()
+                        .py_2()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .child(user_avatar(&u, 44., window, cx))
+                        .child(
+                            div()
+                                .id(ElementId::NamedInteger("liker".into(), id))
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .cursor_pointer()
+                                .on_click(go)
+                                .child(username(&u, cx))
+                                .child(div().type_style(Type::Body).text_color(t.text_secondary).truncate().child(u.name.clone())),
+                        )
+                        .when(id != 0, |d| d.child(follow_toggle(ElementId::NamedInteger("liker-follow".into(), id), id, false, false, true, cx)))
+                }))
+                .into_any_element(),
         };
-        if ids.is_empty() {
-            return self.empty_or_error("heart", "No likes yet", "", cx);
-        }
-        div()
-            .id("likers-scroll")
-            .max_h(px(360.))
-            .overflow_y_scroll()
-            .py_2()
-            .children(ids.into_iter().map(|id| {
-                let u = crate::classic::data::user(cx, id).clone();
-                let go = cx.listener(move |this, _, _, cx| {
-                    this.close(cx);
-                    crate::classic::shell::open_profile(cx, id);
-                });
-                div()
-                    .px_4()
-                    .py_2()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .child(user_avatar(&u, 44., window, cx))
-                    .child(
-                        div()
-                            .id(ElementId::NamedInteger("liker".into(), id))
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .cursor_pointer()
-                            .on_click(go)
-                            .child(username(&u, cx))
-                            .child(div().type_style(Type::Body).text_color(t.text_secondary).truncate().child(u.name.clone())),
-                    )
-                    .when(id != 0, |d| d.child(follow_toggle(ElementId::NamedInteger("liker-follow".into(), id), id, false, false, true, cx)))
-            }))
-            .into_any_element()
+        ui::ink::feel::reveal("likers-reveal", if loading { 0 } else { 1 }, body, window, cx).into_any_element()
     }
 
     fn options_body(&self, post: &mock::Post, cx: &mut Context<Self>) -> AnyElement {

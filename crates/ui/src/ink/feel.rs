@@ -27,6 +27,8 @@ pub type Curve = (Duration, Ease);
 /// Content swapping in place (chat to chat, tab to tab, results): in 140, out 70.
 pub const SWAP_IN: Curve = (ms(140), Ease::Out(3));
 pub const SWAP_OUT: Curve = (ms(70), Ease::In(2));
+/// Loaded content replacing a skeleton placeholder: calm ease-out fade + rise.
+pub const LOAD_IN: Curve = (ms(220), Ease::Out(3));
 /// How far swapped-in content rises into place.
 pub const RISE: f32 = 6.;
 /// Columns and side panels.
@@ -77,6 +79,26 @@ pub fn enter(id: impl Into<ElementId>, index: usize, el: impl IntoElement, windo
         t
     });
     let (p, moving) = st.update(cx, |t, _| {
+        let m = t.tick();
+        (t.value(), m)
+    });
+    motion::drive(window, moving);
+    let rise = if motion::reduced_motion() { 0. } else { RISE * (1. - p) };
+    div().relative().top(px(rise)).opacity(p).child(el)
+}
+
+/// Fade + rise content in whenever a loading placeholder (`key == 0`) transitions to loaded
+/// content (`key != 0`), or when switching between loaded identities. Instant if already loaded
+/// on first mount (cached hits never flash).
+pub fn reveal(id: impl Into<ElementId>, key: u64, el: impl IntoElement, window: &mut Window, cx: &mut App) -> gpui_kit::Div {
+    let st = window.use_keyed_state(id.into(), cx, move |_, _| (key, Tween::fade(1.0f32)));
+    let (p, moving) = st.update(cx, |(k, t), _| {
+        if *k != key {
+            let curve = if *k == 0 && key != 0 { LOAD_IN } else { SWAP_IN };
+            *k = key;
+            t.snap(0.);
+            t.animate_to(1., curve.0, curve.1);
+        }
         let m = t.tick();
         (t.value(), m)
     });

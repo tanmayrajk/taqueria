@@ -50,7 +50,7 @@ pub fn view(window: &mut Window, cx: &mut App) -> AnyElement {
     let mut list = div().id("ink-notifications").size_full().overflow_y_scroll().py(px(6.)).flex().flex_col().children(requests(window, cx));
     let Some(items) = cx.global::<Notifications>().0.clone() else {
         // The rows' shapes (the skeleton waits 150 ms before it pulses).
-        return list
+        let skel = list
             .children((0..7u64).map(|k| {
                 div()
                     .h(px(ROW_H))
@@ -60,12 +60,12 @@ pub fn view(window: &mut Window, cx: &mut App) -> AnyElement {
                     .gap(px(12.))
                     .child(skeleton(ElementId::NamedInteger("ntf-skel-av".into(), k), window, cx).size(px(AV)).rounded(px(radius::FULL)))
                     .child(div().flex_1().flex().flex_col().gap(px(6.)).child(skeleton(ElementId::NamedInteger("ntf-skel-a".into(), k), window, cx).w(px(180.)).h(px(10.))).child(skeleton(ElementId::NamedInteger("ntf-skel-b".into(), k), window, cx).w(px(90.)).h(px(8.))))
-            }))
-            .into_any_element();
+            }));
+        return feel::reveal("ink-ntf-reveal", 0, skel, window, cx).size_full().into_any_element();
     };
     if items.is_empty() {
         let why = cx.global::<Notifications>().1.clone();
-        return list
+        let empty = list
             .child(
                 div()
                     .flex()
@@ -83,8 +83,8 @@ pub fn view(window: &mut Window, cx: &mut App) -> AnyElement {
                             cx.refresh_windows();
                         }))
                     }),
-            )
-            .into_any_element();
+            );
+        return feel::reveal("ink-ntf-reveal", 1, empty, window, cx).size_full().into_any_element();
     }
     let now = mock::now();
     let bucket = |at: i64| match now - at {
@@ -103,7 +103,7 @@ pub fn view(window: &mut Window, cx: &mut App) -> AnyElement {
         }
         list = list.child(feel::enter(ElementId::NamedInteger("ntf-in".into(), ix as u64), ix, notification(ix, a, window, cx), window, cx));
     }
-    list.into_any_element()
+    feel::reveal("ink-ntf-reveal", 1, list, window, cx).size_full().into_any_element()
 }
 
 fn notification(ix: usize, a: &ActivityItem, window: &mut Window, cx: &mut App) -> AnyElement {

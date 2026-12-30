@@ -615,7 +615,7 @@ impl RenderOnce for Profile {
                         .into_any_element()
                 }),
             };
-            return div().id("profile").size_full().child(body).into_any_element();
+            return ui::ink::feel::reveal("profile-reveal", 0, div().id("profile").size_full().child(body), window, cx).size_full().into_any_element();
         };
         let u = user(cx, self.user).clone();
         let ProfileState { tab, from, bio_open } = state_of(self.user, cx);
@@ -935,7 +935,7 @@ impl RenderOnce for Profile {
         if !locked && matches!(tab_key.1, 0 | 2 | 3) && -scroll.offset().y >= scroll.max_offset().y - px(tile_h * 2.) {
             grid_more(self.user, tab_key.1, cx);
         }
-        div()
+        let inner = div()
             .id("profile")
             .size_full()
             .overflow_y_scroll()
@@ -952,8 +952,8 @@ impl RenderOnce for Profile {
                     .child(div().relative().left(px(slide)).opacity(enter).child(body))
                     .child(footer),
             )
-            .child(people_list(window, cx))
-            .into_any_element()
+            .child(people_list(window, cx));
+        ui::ink::feel::reveal("profile-reveal", self.user.saturating_add(1), inner, window, cx).size_full().into_any_element()
     }
 }
 

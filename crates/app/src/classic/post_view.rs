@@ -583,6 +583,7 @@ impl Render for PostView {
         let loaded = self.comments.clone();
         let n_loaded = loaded.as_ref().map_or(0, |l| l.len());
         let mine: Vec<AnyElement> = self.mine.clone().iter().enumerate().map(|(j, c)| self.comment_row(n_loaded + j, c, window, cx)).collect();
+        let comments_loading = self.comments.is_none();
         let comments: AnyElement = match loaded {
             None => crate::classic::widgets::slow_skeleton("pv-skel", window, cx, |cx| {
                 div()
@@ -610,11 +611,9 @@ impl Render for PostView {
                 ),
                 None => ui::empty_state("message-circle", "No comments yet", "Start the conversation.", None, cx),
             },
-            Some(list) => {
-                let rows = div().flex().flex_col().children(list.iter().enumerate().map(|(i, c)| self.comment_row(i, c, window, cx)));
-                crate::classic::widgets::fade_in("pv-comments", rows, window, cx)
-            }
+            Some(list) => div().flex().flex_col().children(list.iter().enumerate().map(|(i, c)| self.comment_row(i, c, window, cx))).into_any_element(),
         };
+        let comments = ui::ink::feel::reveal("pv-comments-reveal", if comments_loading { 0 } else { 1 }, comments, window, cx);
 
         let action = |id: &'static str, glyph: &'static str, color| IconButton::new(id, glyph).side(24.).color(color);
         let footer = div()

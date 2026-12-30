@@ -829,6 +829,8 @@ impl AppView {
                 crate::classic::widgets::fade_in("collection-grid", div().flex().justify_center().child(grid), window, cx)
             }
         };
+        let body_loading = posts.is_none();
+        let body = ui::ink::feel::reveal("collection-reveal", if body_loading { 0 } else { 1 }, body, window, cx);
         // Your activity: Likes and Comments, like Instagram's own page.
         let activity = matches!(key, crate::classic::data::CollectionKey::Liked | crate::classic::data::CollectionKey::Commented);
         let tab = |label: &'static str, k: crate::classic::data::CollectionKey| {

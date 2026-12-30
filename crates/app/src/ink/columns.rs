@@ -41,9 +41,47 @@ pub fn fit(avail: f32, main_min: f32, cols: &[(Col, Option<u64>)]) -> Vec<Option
     w
 }
 
+pub(super) struct DetailLayout {
+    pub takeover: bool,
+    pub width: f32,
+    pub page_width: f32,
+    pub left: f32,
+}
+
+/// Fit as if the panel were open for the entire animation. The open target clears
+/// as soon as closing starts, but switching layouts then would reflow the page.
+pub(super) fn detail_layout(area: f32, progress: f32) -> DetailLayout {
+    let area = area.max(0.);
+    let p = progress.clamp(0., 1.);
+    if let Some(width) = fit(area, HOSTED_MIN, &[(DETAIL, Some(0))])[0] {
+        let page_width = area - (width + GAP) * p;
+        DetailLayout { takeover: false, width, page_width, left: page_width + GAP }
+    } else {
+        DetailLayout { takeover: true, width: area, page_width: area, left: area * (1. - p) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_detail_slides_off_without_reflowing_the_page() {
+        for (progress, left) in [(1., 0.), (0.5, 400.), (0., 800.)] {
+            let layout = detail_layout(800., progress);
+            assert!(layout.takeover);
+            assert_eq!((layout.width, layout.page_width, layout.left), (800., 800., left));
+        }
+    }
+
+    #[test]
+    fn docked_detail_gives_its_space_back_as_it_closes() {
+        for (progress, page_width) in [(1., 816.), (0.5, 1008.), (0., 1200.)] {
+            let layout = detail_layout(1200., progress);
+            assert!(!layout.takeover);
+            assert_eq!((layout.width, layout.page_width, layout.left), (380., page_width, page_width + GAP));
+        }
+    }
 
     #[test]
     fn oldest_closes_first_and_page_keeps_its_floor() {

@@ -144,7 +144,6 @@ pub struct Shell {
     detail: Option<u64>,
     detail_p: Tween<f32>,
     detail_c: Tween<f32>,
-    detail_w: f32,
     /// Notifications opened this run (its rail dot clears).
     notif_seen: bool,
     /// The side column (Notifications) is open.
@@ -237,7 +236,6 @@ impl Shell {
             detail: None,
             detail_p: Tween::new(0.0),
             detail_c: Tween::fade(0.0),
-            detail_w: columns::DETAIL.default,
             notif_seen: false,
             col_shown: false,
             dock_open: false,
@@ -271,7 +269,6 @@ impl Shell {
             detail: None,
             detail_p: Tween::new(0.0),
             detail_c: Tween::fade(0.0),
-            detail_w: columns::DETAIL.default,
             notif_seen: false,
             col_shown: false,
             dock_open: false,
@@ -539,12 +536,6 @@ impl Shell {
                 .children(panel)
                 .into_any_element(),
         )
-    }
-
-    /// The detail column's width if it fits beside the page in this window (layout px).
-    fn detail_fit(&self, window: &Window) -> Option<f32> {
-        let area = ui::zoom::viewport(window).width - RAIL_W - 4.;
-        columns::fit(area, columns::HOSTED_MIN, &[(columns::DETAIL, self.detail)])[0]
     }
 
     fn more_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -985,7 +976,6 @@ impl Shell {
         }
         let area_w = ui::zoom::viewport(window).width - RAIL_W - 4.;
         // The side column: Notifications when you open it (posts open as a dialog over the page).
-        let fits = self.detail_fit(window);
         let shown = self.detail.is_some();
         if shown != self.col_shown {
             // Fold choreography: space first, content after; closing, content first, then space.
@@ -998,9 +988,6 @@ impl Shell {
                 self.detail_p.animate_after(0., ms(90), ms(240), Ease::PANEL);
             }
             moving = true;
-        }
-        if let Some(w) = fits {
-            self.detail_w = w;
         }
         // Messages draws in the floating dock only while it's up (never twice in one frame).
         // Home only: leaving it puts the panel away.
@@ -1021,22 +1008,17 @@ impl Shell {
             }
         }
         motion::drive(window, moving);
-        let takeover = self.detail.is_some() && fits.is_none();
         let p = self.detail_p.value();
         let s = self.swap.value();
         let reduced = motion::reduced_motion();
         let shift = if reduced { 0. } else if self.pending.is_some() { -8. * self.dir * (1. - s) } else { 8. * self.dir * (1. - s) };
-        // One motion: the page narrows exactly as the column opens beside it (no overlap, no
-        // snap at the end). Narrow windows: the column takes the whole area over the page.
-        let dw = if takeover { area_w } else { self.detail_w };
-        let main_w = if takeover { area_w } else { (area_w - (dw + columns::GAP) * p).max(0.) };
+        let columns::DetailLayout { takeover, width: dw, page_width: main_w, left } = columns::detail_layout(area_w, p);
         ui::ink::theme::set_page_width(main_w);
         let card = |d: gpui_kit::Div, fill: gpui_kit::Hsla| d.rounded(px(radius::R12)).bg(fill).border_1().border_color(ink().edge).overflow_hidden();
         // Messages lays out its own columns (inbox on the window, chat and details on cards).
         let bare = self.place == Place::Messages;
         let frame = div().absolute().left_0().top_0().bottom(px(4.)).w(px(main_w));
         let page = if bare { frame } else { card(frame, i.card) }.child(div().size_full().relative().top(px(shift)).opacity(s).child(self.body(cx)));
-        let left = if takeover { area_w * (1. - p) } else { main_w + columns::GAP };
         let c = self.detail_c.value();
         let detail = (p > 0.001).then(|| {
             // Laid out at its full width and clipped while the space opens: nothing inside squeezes.

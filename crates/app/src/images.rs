@@ -4,20 +4,20 @@
 //! re-decode, not a re-download, and a restart doesn't fetch the whole feed again.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     hash::{Hash, Hasher},
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock, RwLock},
     time::{Duration, Instant, SystemTime},
 };
 
-use gpui_kit::{App, AppContext as _, Context, Entity, Global, RenderImage};
+use gpui_kit::{App, AppContext as _, Context, Entity, EntityId, Global, RenderImage};
 
 /// Generated images are rounded up to this many device pixels so tiny resizes reuse entries.
 const BUCKET: u32 = 32;
 /// Texture/memory budget for generated images (4 bytes per pixel).
 const BUDGET_BYTES: usize = 16 * 1024 * 1024;
-/// At most this many generations in flight; extra requests wait for the next frame's ask.
+/// At most this many generations in flight; wake visible requests when a slot frees up.
 const MAX_IN_FLIGHT: usize = 6;
 /// Encoded (JPEG/WebP) bytes kept in memory in front of the disk cache (fast to re-read). Part of
 /// the 250 MB whole-app budget.
@@ -54,7 +54,8 @@ const DRAWN: Duration = Duration::from_millis(250);
 
 pub struct ImageCache {
     entries: HashMap<ImageKey, Entry>,
-    pending: HashMap<ImageKey, ()>,
+    pending: HashMap<ImageKey, HashSet<EntityId>>,
+    waiting_for_slot: HashSet<EntityId>,
     bytes: usize,
     clock: u64,
 }
@@ -64,7 +65,7 @@ pub struct Images(pub Entity<ImageCache>);
 impl Global for Images {}
 
 pub fn init(cx: &mut App) {
-    let cache = cx.new(|_| ImageCache { entries: HashMap::new(), pending: HashMap::new(), bytes: 0, clock: 0 });
+    let cache = cx.new(|_| ImageCache { entries: HashMap::new(), pending: HashMap::new(), waiting_for_slot: HashSet::new(), bytes: 0, clock: 0 });
     cx.set_global(Images(cache));
     std::thread::Builder::new().name("image-cache-trim".into()).spawn(trim_disk).ok();
 }
@@ -412,11 +413,18 @@ pub fn trim(cx: &mut App) {
 /// Returns the image if ready, otherwise schedules generation on a worker (never decodes on the UI thread).
 pub fn get(key: ImageKey, cx: &mut App) -> Option<Arc<RenderImage>> {
     let cache = cx.global::<Images>().0.clone();
-    cache.update(cx, |c, cx| c.get(key, cx))
+    cache.update(cx, |c, cx| c.get(key, None, cx))
+}
+
+/// Like `get`, but explicitly redraw the view waiting for a photo. Cached views may
+/// otherwise keep their last paint even after the image-cache entity is notified.
+pub fn get_for_view(key: ImageKey, view: EntityId, cx: &mut App) -> Option<Arc<RenderImage>> {
+    let cache = cx.global::<Images>().0.clone();
+    cache.update(cx, |c, cx| c.get(key, Some(view), cx))
 }
 
 impl ImageCache {
-    fn get(&mut self, key: ImageKey, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
+    fn get(&mut self, key: ImageKey, view: Option<EntityId>, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         self.clock += 1;
         if let Some(e) = self.entries.get_mut(&key) {
             e.last_used = self.clock;
@@ -426,10 +434,15 @@ impl ImageCache {
         // Same picture at another size (a resize, zoom, or a list re-measuring): show that while
         // this size decodes, instead of a blank that fades back in.
         let stand_in = self.entries.iter().find(|(k, _)| k.seed == key.seed).map(|(_, e)| e.image.clone());
-        if self.pending.contains_key(&key) || self.pending.len() >= MAX_IN_FLIGHT {
+        if let Some(waiters) = self.pending.get_mut(&key) {
+            waiters.extend(view);
             return stand_in;
         }
-        self.pending.insert(key, ());
+        if self.pending.len() >= MAX_IN_FLIGHT {
+            self.waiting_for_slot.extend(view);
+            return stand_in;
+        }
+        self.pending.insert(key, view.into_iter().collect());
         let url = source(key.seed, key.w, key.h);
         let job = cx.background_executor().spawn(async move {
             let rgba = match url {
@@ -442,11 +455,15 @@ impl ImageCache {
         cx.spawn(async move |this, cx| {
             let image = job.await;
             this.update(cx, |c, cx| {
-                c.pending.remove(&key);
+                let mut wake = c.pending.remove(&key).unwrap_or_default();
+                wake.extend(c.waiting_for_slot.drain());
                 c.bytes += (key.w * key.h * 4) as usize;
                 c.entries.insert(key, Entry { image, last_used: c.clock, seen: Instant::now() });
                 c.evict(cx);
                 cx.notify();
+                for view in wake {
+                    App::notify(cx, view);
+                }
             })
             .ok();
         })

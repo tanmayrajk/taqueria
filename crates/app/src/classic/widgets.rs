@@ -113,11 +113,11 @@ impl Photo {
 fn photo_frame(id: ElementId, seed: u64, w: f32, h: f32, window: &mut Window, cx: &mut App) -> (Option<std::sync::Arc<gpui_kit::RenderImage>>, f32) {
     // Drawn at zoom x display scale, so zoomed photos stay sharp and keep their crop.
     let key = ImageKey::new(seed, w, h, window.scale_factor() * ui::zoom::zoom());
-    let image = images::get(key, cx);
+    let image = images::get_for_view(key, window.current_view(), cx);
     let ready = image.is_some();
     let fade = window.use_keyed_state(id, cx, |_, _| Animated::fade(if ready { 1.0 } else { 0.0 }, Spring::SMOOTH));
     let (moving, opacity) = fade.update(cx, |a, _| {
-        if ready {
+        if ready && a.target() != 1.0 {
             a.animate_to(1.0);
         }
         (a.tick(), a.value())
@@ -613,6 +613,7 @@ impl RenderOnce for Carousel {
         let x = x.clamp(0., (n - 1) as f32);
         let [tl, tr, br, bl] = r;
         let radii = gpui_kit::Corners { top_left: tl, top_right: tr, bottom_right: br, bottom_left: bl };
+        let mut waiting = false;
         let slides: Vec<_> = self.seeds.iter().enumerate().filter_map(|(i, &seed)| {
             let offset = i as f32 - x;
             if offset.abs() >= 1. {
@@ -620,10 +621,33 @@ impl RenderOnce for Carousel {
             }
             let id = ElementId::Name(format!("{:?}-slide-{i}", self.id).into());
             let (image, opacity) = photo_frame(id, seed, w, h, window, cx);
+            waiting |= image.is_none() || opacity < 0.999;
             image.map(|image| gpui_kit::canvas(|_, _, _| (), move |viewport, _, window, _| {
                 paint_carousel_slide(window, viewport, offset, radii, image);
             }).absolute().inset_0().opacity(opacity))
         }).collect();
+        let loading = waiting.then(|| {
+            let id = ElementId::Name(format!("{:?}-slide-skeleton", self.id).into());
+            let fill = theme(cx).surface4;
+            ui::ink::skeleton(id, window, cx).bg(fill).absolute().inset_0()
+                .rounded_tl(tl).rounded_tr(tr).rounded_br(br).rounded_bl(bl)
+        });
+        // Warm only the neighbours of a settled, visible carousel, after requesting its current
+        // slide above. Off-screen carousels shouldn't compete for image workers.
+        let prefetch = (!moving).then(|| {
+            let next = self.seeds.get(index + 1).copied();
+            let prev = index.checked_sub(1).and_then(|i| self.seeds.get(i)).copied();
+            gpui_kit::canvas(move |bounds, window, cx| {
+                let visible = window.content_mask().bounds.intersect(&bounds);
+                if visible.size.width > px(0.) && visible.size.height > px(0.) {
+                    window.defer(cx, move |window, cx| {
+                        for seed in next.into_iter().chain(prev) {
+                            load_photo(seed, w, h, window, cx);
+                        }
+                    });
+                }
+            }, |_, _, _, _| {}).absolute().inset_0()
+        });
         let t = theme(cx);
         let arrow = |dir: i32| {
             let state = state.clone();
@@ -670,8 +694,10 @@ impl RenderOnce for Carousel {
             .child(
                 div().absolute().inset_0().overflow_hidden()
                     .rounded_tl(tl).rounded_tr(tr).rounded_br(br).rounded_bl(bl)
-                    .bg(t.surface4)
-                    .children(slides),
+                    .bg(if waiting { t.surface2 } else { t.surface4 })
+                    .children(loading)
+                    .children(slides)
+                    .children(prefetch),
             )
             .when(index > 0, |d| d.child(arrow(-1)))
             .when(index + 1 < n, |d| d.child(arrow(1)))

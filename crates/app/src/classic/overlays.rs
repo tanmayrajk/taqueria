@@ -108,13 +108,15 @@ fn origin_of(origins: &[Bounds<Pixels>], origin: Bounds<Pixels>, start: usize, i
     })
 }
 
-/// Frames have no audio info yet (mock has none); the mute control and `m` key only show for audio.
-fn frame_has_audio(_story: &Story, _segment: usize) -> bool {
-    false
+/// The mute control, volume slider, and `m` key show for story frames that play video.
+fn frame_has_audio(story: &Story, segment: usize) -> bool {
+    story.videos.get(segment).is_some_and(Option::is_some)
 }
 
 pub struct StoryViewer {
     stories: Arc<Vec<Story>>,
+    fetching: std::collections::HashSet<usize>,
+    failed_stories: std::collections::HashSet<usize>,
     index: usize,
     segment: usize,
     progress: f32,
@@ -145,7 +147,8 @@ pub struct StoryViewer {
     closing: bool,
     closed: bool,
     paused: bool,
-    muted: bool,
+    vol_bar: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    vol_drag: bool,
     menu: bool,
     replying: bool,
     typing: bool,
@@ -178,6 +181,8 @@ impl StoryViewer {
             liked: ev.stories.iter().map(|s| (0..s.segments.len()).map(|i| s.liked.get(i).copied().unwrap_or(false)).collect()).collect(),
             rail: Animated::new(ev.index as f32, RAIL),
             stories: ev.stories,
+            fetching: Default::default(),
+            failed_stories: Default::default(),
             index: ev.index,
             segment,
             progress: 0.0,
@@ -197,7 +202,8 @@ impl StoryViewer {
             closing: false,
             closed: false,
             paused: false,
-            muted: false,
+            vol_bar: Default::default(),
+            vol_drag: false,
             menu: false,
             replying: false,
             typing: false,
@@ -206,6 +212,29 @@ impl StoryViewer {
             last_tick: None,
             _subs: vec![sub],
         }
+    }
+
+    fn load_story_frames(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(story) = self.stories.get(index).filter(|s| s.segments.is_empty()) else { return };
+        if self.fetching.len() >= 2 || self.failed_stories.contains(&index) || !self.fetching.insert(index) { return; }
+        let user = story.user;
+        let data = cx.global::<crate::classic::data::Data>().0.clone();
+        cx.spawn(async move |view, cx| {
+            let loaded = cx.background_spawn(async move { data.story_of(user) }).await;
+            let _ = view.update(cx, |this, cx| {
+                this.fetching.remove(&index);
+                if let Some(mut loaded) = loaded.filter(|s| !s.segments.is_empty()) {
+                    let slot = &mut Arc::make_mut(&mut this.stories)[index];
+                    loaded.close = slot.close;
+                    loaded.seen = slot.seen;
+                    this.liked[index] = (0..loaded.segments.len()).map(|i| loaded.liked.get(i).copied().unwrap_or(false)).collect();
+                    *slot = loaded;
+                } else {
+                    this.failed_stories.insert(index);
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 
     /// Centred card: 96% of the page under the title bar, 9:16. Uses the page's measured bounds
@@ -288,6 +317,10 @@ impl StoryViewer {
         crate::classic::media::stop(cx);
         self.closing = true;
         self.close_at = Some(Instant::now());
+        self.video_tried = None;
+        self.drag.active = false;
+        self.down_at = None;
+        self.vol_drag = false;
         self.menu = false;
         // Fold the drag offset into the frame so the return flight starts where the card is.
         let mut b = self.shown;
@@ -309,6 +342,10 @@ impl StoryViewer {
 
     fn go_user(&mut self, i: usize, cx: &mut Context<Self>) {
         crate::classic::media::stop(cx);
+        self.video_tried = None;
+        self.drag.active = false;
+        self.down_at = None;
+        self.vol_drag = false;
         self.index = i;
         self.segment = 0;
         self.progress = 0.0;
@@ -319,6 +356,11 @@ impl StoryViewer {
 
     fn step(&mut self, dir: i32, cx: &mut Context<Self>) {
         crate::classic::media::stop(cx);
+        self.video_tried = None;
+        self.drag.active = false;
+        self.down_at = None;
+        self.vol_drag = false;
+        self.menu = false;
         let segs = self.stories[self.index].segments.len();
         let next = self.segment as i32 + dir;
         if next >= 0 && (next as usize) < segs {
@@ -334,23 +376,63 @@ impl StoryViewer {
         cx.notify();
     }
 
-    fn toggle_pause(&mut self, cx: &mut Context<Self>) {
-        self.paused = !self.paused;
+    fn video_key(&self) -> String {
+        self.stories.get(self.index).map(|s| format!("story-{}-{}", s.user, self.segment)).unwrap_or_default()
+    }
+
+    fn set_volume_at(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let Some(b) = self.vol_bar.get() else { return };
+        if b.size.width <= px(0.) {
+            return;
+        }
+        let key = self.video_key();
+        crate::classic::media::set_volume_for(cx, &key, ((x - b.origin.x) / b.size.width).clamp(0., 1.));
         cx.notify();
     }
 
-    fn on_key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn release_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.replying = false;
+        window.focus(&self.focus, cx);
+    }
+
+    fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = false;
+        self.drag.active = false;
+        self.down_at = None;
+        self.release_focus(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_pause(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu || self.replying {
+            // Leaving the menu or reply box via the Play button always resumes playback.
+            self.menu = false;
+            self.paused = false;
+            self.drag.active = false;
+            self.down_at = None;
+            self.release_focus(window, cx);
+        } else {
+            self.paused = !self.paused;
+            self.drag.active = false;
+            self.down_at = None;
+        }
+        cx.notify();
+    }
+
+    fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.replying {
             return; // typing in the reply pill
         }
         match e.keystroke.key.as_str() {
+            "escape" if self.menu => self.close_menu(window, cx),
             "left" => self.step(-1, cx),
             "right" => self.step(1, cx),
             "up" if self.index > 0 => self.go_user(self.index - 1, cx),
             "down" if self.index + 1 < self.stories.len() => self.go_user(self.index + 1, cx),
-            "space" => self.toggle_pause(cx),
+            "space" => self.toggle_pause(window, cx),
             "m" if frame_has_audio(&self.stories[self.index], self.segment) => {
-                self.muted = !self.muted;
+                let key = self.video_key();
+                crate::classic::media::toggle_mute(cx, &key);
                 cx.notify();
             }
             _ => return,
@@ -358,17 +440,39 @@ impl StoryViewer {
         cx.stop_propagation();
     }
 
-    fn on_down(&mut self, e: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.closing || self.menu {
-            return; // the page handler closes the menu
+    fn on_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
         }
+        if self.menu {
+            self.close_menu(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        self.release_focus(window, cx);
         self.drag.begin(e.position);
         self.down_at = Some(Instant::now());
         cx.notify();
     }
 
     fn on_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.drag.active || e.pressed_button != Some(MouseButton::Left) {
+        if self.vol_drag {
+            if e.pressed_button == Some(MouseButton::Left) {
+                self.set_volume_at(e.position.x, cx);
+            } else {
+                self.vol_drag = false;
+            }
+            return;
+        }
+        if !self.drag.active {
+            return;
+        }
+        if e.pressed_button != Some(MouseButton::Left) {
+            // Release happened outside the page or was swallowed by another element: don't stay stuck paused.
+            self.drag.active = false;
+            self.down_at = None;
+            self.drag_y.animate_to(0.0);
+            cx.notify();
             return;
         }
         let d = self.drag.update(e.position);
@@ -379,6 +483,10 @@ impl StoryViewer {
     }
 
     fn on_up(&mut self, e: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.vol_drag {
+            self.vol_drag = false;
+            return;
+        }
         if !self.drag.active {
             return;
         }
@@ -410,9 +518,9 @@ impl StoryViewer {
     fn preview(&self, i: usize, b: Bounds<Pixels>, alpha: f32, image_size: (f32, f32), window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let story = &self.stories[i];
         let u = user(cx, story.user).clone();
-        let seed = story.segments[0];
+        let seed = story.segments.first().copied();
         let seen = crate::classic::data::story_seen(cx, story.user, story.seen);
-        let image = images::get(ImageKey::new(seed, image_size.0, image_size.1, window.scale_factor()), cx);
+        let image = seed.and_then(|seed| images::get(ImageKey::new(seed, image_size.0, image_size.1, window.scale_factor()), cx));
         // Overlay and label fade in as a card leaves the centre.
         let label = (i as f32 - self.rail.value()).abs().min(1.0);
         div()
@@ -447,7 +555,7 @@ impl StoryViewer {
                     .gap_1()
                     .child(ui::story_ring_close(user_avatar(&u, 56., window, cx), 56., seen, crate::classic::feed::close_story(cx, u.id), theme(cx).bg_app, cx))
                     .child(div().mt_1().type_style(Type::BodyStrong).text_color(gpui_kit::white()).child(u.username.clone()))
-                    .child(div().type_style(Type::Callout).text_color(gpui_kit::hsla(0., 0., 1., 0.6)).child(story_age(seed))),
+                    .child(div().type_style(Type::Callout).text_color(gpui_kit::hsla(0., 0., 1., 0.6)).child(seed.map(story_age).unwrap_or_default())),
             )
             .into_any_element()
     }
@@ -465,9 +573,17 @@ impl Render for StoryViewer {
             // Let the parent drop us. A refresh while drawing is ignored, so ask after this frame.
             crate::classic::shell::overlay_done(cx);
         }
-        let playing = !self.closing && !self.is_paused() && self.frame.is_settled();
+        if !self.closing {
+            self.load_story_frames(self.index, cx);
+            if self.stories.get(self.index).is_some_and(|s| !s.segments.is_empty()) {
+                self.load_story_frames(self.index + 1, cx);
+            }
+        }
         // A video frame: plays with sound, pauses with the viewer, and sets the segment's length.
         let video = self.stories.get(self.index).and_then(|s| s.videos.get(self.segment).cloned().flatten());
+        // Start counting a photo's display time only once its first image is ready.
+        let playing = !self.closing && !self.is_paused() && self.frame.is_settled()
+            && (video.is_some() || self.marked == Some((self.index, self.segment)));
         let vkey = self.stories.get(self.index).map(|s| format!("story-{}-{}", s.user, self.segment)).unwrap_or_default();
         if let Some(url) = &video
             && !self.closing
@@ -491,6 +607,7 @@ impl Render for StoryViewer {
                 }
                 // Loading a video: hold at 0 instead of running the 5 s photo timer.
                 Some(_) => {}
+                None if video.is_some() => {}
                 None => {
                     self.progress += dt / SEGMENT_SECONDS;
                     if self.progress >= 1.0 {
@@ -536,29 +653,26 @@ impl Render for StoryViewer {
             }
         }
 
-        // Report each frame once it's on screen; already-seen reels (and highlights) aren't re-sent.
-        if !self.closing && self.marked != Some((self.index, self.segment)) {
-            self.marked = Some((self.index, self.segment));
-            let story = &self.stories[self.index];
-            if !story.seen {
-                crate::classic::data::mark_story_seen(cx, story, self.segment);
-            }
-        }
         let story = &self.stories[self.index];
         let u = user(cx, story.user).clone();
-        let seed = story.segments[self.segment];
+        let seed = story.segments.get(self.segment).copied();
         let segs = story.segments.len();
         let liked = self.liked.get(self.index).and_then(|l| l.get(self.segment)).copied().unwrap_or(false);
         // Generate once at the final size; the zoom just scales that texture.
-        let key = ImageKey::new(seed, target.size.width.as_f32(), target.size.height.as_f32(), window.scale_factor());
-        let image = images::get(key, cx);
+        let image = seed.and_then(|seed| images::get(ImageKey::new(seed, target.size.width.as_f32(), target.size.height.as_f32(), window.scale_factor()), cx));
         // Warm the next frame and the neighbours' first frames so tapping through never waits on a download.
         let ahead = [story.segments.get(self.segment + 1).copied(), self.stories.get(self.index + 1).and_then(|s| s.segments.first().copied()), self.index.checked_sub(1).and_then(|i| self.stories.get(i)).and_then(|s| s.segments.first().copied())];
         for s in ahead.into_iter().flatten() {
             images::get(ImageKey::new(s, target.size.width.as_f32(), target.size.height.as_f32(), window.scale_factor()), cx);
         }
         // A playing video frame replaces the still.
-        let image = crate::classic::media::frame(window, cx, &format!("story-{}-{}", story.user, self.segment)).or(image);
+        let image = crate::classic::media::frame(window, cx, &vkey).or(image);
+        // Don't mark the loading placeholder as seen or count it against the frame's display time.
+        if image.is_some() && !self.closing && self.marked != Some((self.index, self.segment)) {
+            self.marked = Some((self.index, self.segment));
+            if !story.seen { crate::classic::data::mark_story_seen(cx, story, self.segment); }
+            window.request_animation_frame();
+        }
         // Round as the avatar it zooms out of, square-ish (8 px) once open.
         let corner = px(8.0) + gpui_kit::px((1.0 - open) * main.size.width.min(main.size.height).as_f32() / 2.);
         let has_prev = self.index > 0 || self.segment > 0;
@@ -622,19 +736,112 @@ impl Render for StoryViewer {
                     .items_center()
                     .gap_2()
                     .child(crate::classic::widgets::profile_link("story-avatar", u.id, user_avatar(&u, 32., window, cx)))
-                    .child(crate::classic::widgets::profile_link("story-user", u.id, div().type_style(Type::BodyStrong).text_color(white).child(u.username.clone())))
-                    .child(div().type_style(Type::Callout).text_color(dim(0.6)).child(story_age(seed)))
-                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(crate::classic::widgets::profile_link("story-user", u.id, div().type_style(Type::BodyStrong).text_color(white).child(u.username.clone())))
+                                    .child(div().flex_shrink_0().type_style(Type::Callout).text_color(dim(0.6)).child(seed.map(story_age).unwrap_or_default())),
+                            )
+                            .when_some(story.audio.get(self.segment).and_then(|a| a.clone()), |d, (title, artist)| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .child(div().flex_shrink_0().child(icon("audio-lines", 12., white)))
+                                        .child(
+                                            div()
+                                                .type_style(Type::Caption)
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(white)
+                                                .whitespace_nowrap()
+                                                .child(title),
+                                        )
+                                        .when_some(artist, |d, artist| {
+                                            d.child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .type_style(Type::Caption)
+                                                    .text_color(dim(0.75))
+                                                    .child(format!("· {artist}")),
+                                            )
+                                        }),
+                                )
+                            }),
+                    )
                     .when(frame_has_audio(story, self.segment), |d| {
-                        d.child(header_btn("story-mute", if self.muted { "volume-x" } else { "volume-2" }, 20.).on_click(cx.listener(|this, _, _, cx| {
-                            this.muted = !this.muted;
-                            cx.notify();
-                        })))
+                        let story_muted = crate::classic::media::is_muted(cx, &vkey);
+                        let story_volume = if story_muted { 0. } else { crate::classic::media::volume_for(cx, &vkey) };
+                        let vol_bar = self.vol_bar.clone();
+                        let mute_key = vkey.clone();
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .id("story-volume")
+                                        .w(px(64.))
+                                        .px(px(6.))
+                                        .h(px(20.))
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                                            this.vol_drag = true;
+                                            this.set_volume_at(e.position.x, cx);
+                                            cx.stop_propagation();
+                                        }))
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .w_full()
+                                                .h(px(4.))
+                                                .rounded(radius::FULL)
+                                                .bg(dim(0.35))
+                                                .child(div().absolute().left_0().top_0().h_full().w(gpui_kit::relative(story_volume)).rounded(radius::FULL).bg(white))
+                                                .child(div().absolute().top(px(-4.)).left(gpui_kit::relative(story_volume)).ml(px(-6.)).size(px(12.)).rounded(radius::FULL).bg(white))
+                                                .child(gpui_kit::canvas(move |b, _, _| vol_bar.set(Some(b)), |_, _, _, _| {}).absolute().inset_0()),
+                                        ),
+                                )
+                                .child(header_btn("story-mute", if story_volume == 0. { "volume-x" } else { "volume-2" }, 20.).on_click(cx.listener(move |_, _, _, cx| {
+                                    crate::classic::media::toggle_mute(cx, &mute_key);
+                                    cx.notify();
+                                }))),
+                        )
                     })
-                    .child(header_btn("story-pause", if self.paused { "play" } else { "pause" }, 16.).on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))))
-                    .child(header_btn("story-more", "ellipsis", 20.).on_click(cx.listener(|this, _, _, cx| {
-                        this.menu = !this.menu;
-                        cx.notify();
+                    .child(
+                        header_btn("story-pause", if self.paused || self.menu || self.replying { "play" } else { "pause" }, 16.)
+                            .on_click(cx.listener(|this, _, window, cx| this.toggle_pause(window, cx))),
+                    )
+                    .child(header_btn("story-more", "ellipsis", 20.).on_click(cx.listener(|this, _, window, cx| {
+                        if this.menu {
+                            this.close_menu(window, cx);
+                        } else {
+                            this.menu = true;
+                            this.drag.active = false;
+                            this.down_at = None;
+                            this.release_focus(window, cx);
+                            cx.notify();
+                        }
                     }))),
             );
 
@@ -656,9 +863,8 @@ impl Render for StoryViewer {
                     .px_3()
                     .py_2()
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.menu = false;
-                        cx.notify();
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_menu(window, cx);
                     }))
                     .child(div().relative().type_style(Type::Body).text_color(if label == "Report" { t.danger } else { t.text }).child(label))
             }));
@@ -766,13 +972,14 @@ impl Render for StoryViewer {
                     .bg(gpui_kit::rgb(0x1A1A1A))
                     .opacity(fade)
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, window, cx| {
-                        window.focus(&this.focus, cx);
                         if this.menu {
-                            this.menu = false;
-                            cx.notify();
+                            this.close_menu(window, cx);
                         } else if !this.shown.contains(&e.position) {
                             // The backdrop beside the card dismisses, like Instagram.
+                            this.release_focus(window, cx);
                             this.close(cx);
+                        } else {
+                            this.release_focus(window, cx);
                         }
                     }))
                     .on_mouse_move(cx.listener(Self::on_move))
@@ -804,7 +1011,19 @@ impl Render for StoryViewer {
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_down))
                     .when_some(image, |d, im| d.child(img(ImageSource::Render(im)).size_full().object_fit(gpui_kit::ObjectFit::Cover)))
                     .child(header)
-                    .child(reply_bar)
+                    .when(seed.is_some(), |d| d.child(reply_bar))
+                    .when(seed.is_none(), |d| {
+                        let failed = self.failed_stories.contains(&self.index);
+                        d.child(div().absolute().inset_0().flex().items_center().justify_center()
+                            .child(ui::Pressable::new("retry-story")
+                                .px_4().py_2().rounded(radius::FULL)
+                                .when(failed, |d| d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                    this.failed_stories.remove(&this.index);
+                                    this.load_story_frames(this.index, cx);
+                                    cx.notify();
+                                })))
+                                .child(div().type_style(Type::Callout).text_color(white).child(if failed { "Story unavailable · Retry" } else { "Loading story…" }))))
+                    })
                     .when(menu_p > 0.01, |d| d.child(menu)),
             )
             .when(has_prev, |d| {
@@ -1205,11 +1424,15 @@ impl Toasts {
         cx.notify();
     }
 
+    fn toast_h(t: &Toast) -> f32 {
+        if t.body.is_empty() { 46. } else { TOAST_H }
+    }
+
     fn relayout(&mut self) {
-        let mut i = 0;
+        let mut y = 0.;
         for t in self.items.iter_mut().filter(|t| !t.leaving) {
-            t.y.animate_to(-(i as f32) * (TOAST_H + TOAST_GAP));
-            i += 1;
+            t.y.animate_to(-y);
+            y += Self::toast_h(t) + TOAST_GAP;
         }
     }
 
@@ -1297,7 +1520,7 @@ impl Render for Toasts {
                     .bottom(px(-t.y.value()))
                     .left(px(t.x.value()))
                     .w(px(TOAST_W))
-                    .h(px(TOAST_H))
+                    .h(px(Self::toast_h(t)))
                     .opacity(a)
                     .px_4()
                     .rounded(radius::LG)
@@ -1332,7 +1555,7 @@ impl Render for Toasts {
                             .flex()
                             .flex_col()
                             .child(div().type_style(Type::BodyStrong).text_color(th.text).child(t.title.clone()))
-                            .child(div().type_style(Type::Callout).text_color(th.text_secondary).child(t.body.clone())),
+                            .when(!t.body.is_empty(), |d| d.child(div().type_style(Type::Callout).text_color(th.text_secondary).child(t.body.clone()))),
                     )
                     .when_some(t.action.clone(), |d, (label, f)| {
                         d.child(

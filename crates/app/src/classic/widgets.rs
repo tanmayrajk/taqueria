@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use ui::px;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, ElementId, Entity, FontWeight, ImageSource, InteractiveElement as _, IntoElement,
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, FontWeight, InteractiveElement as _, IntoElement,
     MouseButton, ParentElement, Pixels, Render, RenderOnce, StatefulInteractiveElement as _, Styled, StyledImage as _, Task,
     Window, anchored, deferred, div, hsla, img, prelude::FluentBuilder, 
 };
@@ -87,12 +87,6 @@ impl Photo {
         self.radius = [r; 4];
         self
     }
-
-    /// Different corners, e.g. a photo under a card's header rounds only its bottom.
-    pub fn corners(mut self, tl: Pixels, tr: Pixels, br: Pixels, bl: Pixels) -> Self {
-        self.radius = [tl, tr, br, bl];
-        self
-    }
 }
 
 impl RenderOnce for Photo {
@@ -111,6 +105,8 @@ impl RenderOnce for Photo {
         motion::drive(window, moving);
         let [tl, tr, br, bl] = self.radius;
         div()
+            .relative()
+            .flex_shrink_0()
             .w(px(self.w))
             .h(px(self.h))
             .rounded_tl(tl)
@@ -119,9 +115,13 @@ impl RenderOnce for Photo {
             .rounded_bl(bl)
             .overflow_hidden()
             .bg(theme(cx).surface4)
-            // overflow_hidden clips to a rectangle, so the image carries the radius itself.
             .when_some(image, |d, image| {
-                d.child(img(ImageSource::Render(image)).size_full().rounded_tl(tl).rounded_tr(tr).rounded_br(br).rounded_bl(bl).object_fit(gpui_kit::ObjectFit::Cover).opacity(opacity))
+                // Paint into the exact card rect so fitting the image cannot move its corners.
+                let corners = gpui_kit::Corners { top_left: tl, top_right: tr, bottom_left: bl, bottom_right: br };
+                d.child(gpui_kit::canvas(|_, _, _| (), move |bounds, _, window, _| {
+                    let cover = gpui_kit::ObjectFit::Cover.get_bounds(bounds, image.size(0));
+                    let _ = window.paint_image(bounds, cover, corners, image, 0, false);
+                }).absolute().inset_0().opacity(opacity))
             })
     }
 }
@@ -320,7 +320,7 @@ impl RenderOnce for VideoView {
             .rounded(radius::FULL)
             .bg(hsla(0., 0., 0., 0.55))
             .flex()
-            .flex_row()
+            .flex_row_reverse()
             .items_center()
             .gap_2()
             .child(
@@ -337,7 +337,8 @@ impl RenderOnce for VideoView {
             .child(
                 div()
                     .id("video-volume")
-                    .w(px(64.))
+                    .w(px(76.))
+                    .px(px(6.))
                     .h(px(16.))
                     .flex()
                     .items_center()
@@ -428,7 +429,7 @@ impl RenderOnce for Carousel {
                 .cursor_pointer()
                 .on_click(move |e, _, cx| {
                     let origin = rect.get().unwrap_or_else(|| crate::classic::media_view::origin_around(e.position(), w, h));
-                    let open = crate::classic::media_view::MediaOpen { key: format!("photo-{seed}"), seed, ratio: w / h, video: None, origin };
+                    let open = crate::classic::media_view::MediaOpen { key: format!("photo-{seed}"), seed, ratio: w / h, video: None, origin, preview: None };
                     crate::classic::media_view::click(cx, e.click_count(), open);
                 })
                 .child(photo(ElementId::Name("carousel-photo".into()), seed, w, h).radius(r))
@@ -487,7 +488,7 @@ impl RenderOnce for Carousel {
             .cursor_pointer()
             .on_click(move |e, _, cx| {
                 let origin = rect.get().unwrap_or_else(|| crate::classic::media_view::origin_around(e.position(), w, h));
-                let open = crate::classic::media_view::MediaOpen { key: format!("photo-{current}"), seed: current, ratio: w / h, video: None, origin };
+                let open = crate::classic::media_view::MediaOpen { key: format!("photo-{current}"), seed: current, ratio: w / h, video: None, origin, preview: None };
                 crate::classic::media_view::click(cx, e.click_count(), open);
             })
             .child(tracker)

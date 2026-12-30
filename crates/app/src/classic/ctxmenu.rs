@@ -24,6 +24,7 @@ use crate::classic::data::{self, Data};
 
 pub struct Item {
     pub(crate) label: SharedString,
+    pub(crate) icon: Option<&'static str>,
     pub(crate) danger: bool,
     /// A section title: not clickable, skipped by the keyboard.
     pub(crate) header: bool,
@@ -33,7 +34,7 @@ pub struct Item {
 }
 
 pub fn item(label: impl Into<SharedString>, run: impl FnOnce(&mut App) + 'static) -> Item {
-    Item { label: label.into(), danger: false, header: false, checked: false, run: Box::new(run) }
+    Item { label: label.into(), icon: None, danger: false, header: false, checked: false, run: Box::new(run) }
 }
 
 /// A small section title between items.
@@ -49,6 +50,11 @@ impl Item {
 
     pub fn checked(mut self, on: bool) -> Self {
         self.checked = on;
+        self
+    }
+
+    pub fn icon(mut self, name: &'static str) -> Self {
+        self.icon = Some(name);
         self
     }
 }
@@ -144,38 +150,79 @@ impl Render for CtxMenu {
         let a = crate::classic::widgets::enter(ElementId::NamedInteger("ctx-in".into(), self.epoch), Spring::SNAPPY, window, cx);
         // Lists with a current choice keep a check column so labels line up.
         let checks = o.items.iter().any(|i| i.checked);
-        let rows: Vec<AnyElement> = o
-            .items
-            .iter()
-            .enumerate()
-            .map(|(ix, it)| {
-                if it.header {
-                    return div().h(px(26.)).px_3().pt(px(6.)).flex().items_center().type_style(Type::Caption).text_color(t.text_tertiary).child(it.label.clone()).into_any_element();
-                }
-                div()
-                    .id(ElementId::NamedInteger("ctx-item".into(), ix as u64))
-                    .h(px(34.))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .rounded(radius::MD)
-                    .cursor_pointer()
-                    .type_style(Type::Callout)
-                    .text_color(if it.danger { t.heart } else { t.text })
-                    .when(o.sel == Some(ix), |d| d.bg(hsla(0., 0., 0.5, 0.14)))
-                    .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
-                        if let Some(o) = this.open.as_mut().filter(|o| o.sel != Some(ix)) {
-                            o.sel = Some(ix);
-                            cx.notify();
-                        }
-                    }))
-                    .on_click(cx.listener(move |this, _, window, cx| this.pick(ix, window, cx)))
-                    .gap_2()
-                    .when(checks, |d| d.child(div().w(px(16.)).flex_shrink_0().when(it.checked, |d| d.child(ui::icon("check", 16., t.accent)))))
-                    .child(div().min_w_0().truncate().child(it.label.clone()))
-                    .into_any_element()
-            })
-            .collect();
+        let tile_only = !o.items.is_empty() && o.items.len() <= 3 && o.items.iter().all(|i| i.icon.is_some() && !i.header && !i.checked);
+        let body: AnyElement = if tile_only {
+            div()
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .gap_1()
+                .children(o.items.iter().enumerate().map(|(ix, it)| {
+                    let glyph = it.icon.unwrap_or("copy");
+                    let color = if it.danger { t.heart } else { t.text };
+                    div()
+                        .id(ElementId::NamedInteger("ctx-tile".into(), ix as u64))
+                        .flex_1()
+                        .min_w_0()
+                        .py_2()
+                        .px_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_1()
+                        .rounded(radius::MD)
+                        .cursor_pointer()
+                        .type_style(Type::Caption)
+                        .text_color(color)
+                        .when(o.sel == Some(ix), |d| d.bg(hsla(0., 0., 0.5, 0.14)))
+                        .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
+                            if let Some(o) = this.open.as_mut().filter(|o| o.sel != Some(ix)) {
+                                o.sel = Some(ix);
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, _, window, cx| this.pick(ix, window, cx)))
+                        .child(ui::icon(glyph, 16., color))
+                        .child(div().truncate().child(it.label.clone()))
+                }))
+                .into_any_element()
+        } else {
+            let rows: Vec<AnyElement> = o
+                .items
+                .iter()
+                .enumerate()
+                .map(|(ix, it)| {
+                    if it.header {
+                        return div().h(px(26.)).px_3().pt(px(6.)).flex().items_center().type_style(Type::Caption).text_color(t.text_tertiary).child(it.label.clone()).into_any_element();
+                    }
+                    div()
+                        .id(ElementId::NamedInteger("ctx-item".into(), ix as u64))
+                        .h(px(34.))
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .rounded(radius::MD)
+                        .cursor_pointer()
+                        .type_style(Type::Callout)
+                        .text_color(if it.danger { t.heart } else { t.text })
+                        .when(o.sel == Some(ix), |d| d.bg(hsla(0., 0., 0.5, 0.14)))
+                        .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
+                            if let Some(o) = this.open.as_mut().filter(|o| o.sel != Some(ix)) {
+                                o.sel = Some(ix);
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, _, window, cx| this.pick(ix, window, cx)))
+                        .gap_2()
+                        .when(checks, |d| d.child(div().w(px(16.)).flex_shrink_0().when(it.checked, |d| d.child(ui::icon("check", 16., t.accent)))))
+                        .when_some(it.icon, |d, glyph| d.child(ui::icon(glyph, 15., if it.danger { t.heart } else { t.text })))
+                        .child(div().min_w_0().truncate().child(it.label.clone()))
+                        .into_any_element()
+                })
+                .collect();
+            div().flex().flex_col().children(rows).into_any_element()
+        };
         root.child(
             deferred(
                 anchored().position(o.pos).snap_to_window_with_margin(px(8.)).child(
@@ -185,15 +232,13 @@ impl Render for CtxMenu {
                         .top(px((1. - a) * -6.))
                         .opacity(a)
                         .occlude()
-                        .min_w(px(208.))
-                        .max_w(px(360.))
-                        .p_1()
-                        .rounded(radius::LG)
+                        .when(tile_only, |d| d.w(px(236.)).p_2().rounded(radius::XL).border_1().border_color(t.border_subtle))
+                        .when(!tile_only, |d| d.min_w(px(208.)).max_w(px(360.)).p_1().rounded(radius::LG))
                         .bg(t.surface3)
                         .shadow(t.e2())
                         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                         .on_mouse_down_out(cx.listener(|this, _, window, cx| drop(this.close(window, cx))))
-                        .children(rows),
+                        .child(body),
                 ),
             )
             .with_priority(3),
@@ -237,7 +282,7 @@ fn saved(cx: &mut App, path: PathBuf) {
 }
 
 /// Full-resolution file of a photo, into the download folder; a toast says how it went.
-fn save_image(cx: &mut App, url: String, name: String) {
+pub(crate) fn save_image(cx: &mut App, url: String, name: String) {
     background(
         cx,
         move || {
@@ -327,8 +372,33 @@ pub fn save_video(cx: &mut App, url: String, name: String) {
     );
 }
 
+#[cfg(target_os = "linux")]
+fn copy_png_linux(png: &[u8]) -> bool {
+    use std::{
+        io::Write as _,
+        process::{Command, Stdio},
+    };
+    let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+    if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+        candidates.push(("wl-copy", &["--type", "image/png"]));
+    }
+    if std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
+        candidates.push(("xclip", &["-selection", "clipboard", "-t", "image/png"]));
+    }
+    for (bin, args) in candidates {
+        let Ok(mut child) = Command::new(bin).args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+            continue;
+        };
+        let wrote = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(png).is_ok());
+        if wrote && child.wait().is_ok_and(|s| s.success()) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Photo to the clipboard as a PNG.
-fn copy_image(cx: &mut App, url: String) {
+pub(crate) fn copy_image(cx: &mut App, url: String) {
     background(
         cx,
         move || {
@@ -336,11 +406,20 @@ fn copy_image(cx: &mut App, url: String) {
             let img = image::load_from_memory(&bytes).ok()?;
             let mut png = std::io::Cursor::new(Vec::new());
             img.write_to(&mut png, image::ImageFormat::Png).ok()?;
-            Some(png.into_inner())
+            let png = png.into_inner();
+            #[cfg(target_os = "linux")]
+            let external = copy_png_linux(&png);
+            #[cfg(not(target_os = "linux"))]
+            let external = false;
+            Some((png, external))
         },
-        |png, cx| match png {
-            Some(png) => {
-                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png)));
+        |res, cx| match res {
+            Some((png, external)) => {
+                // On Wayland, GPUI's write_to_clipboard only offers text MIME types, so don't
+                // clobber a successful wl-copy / xclip image selection.
+                if !external {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png)));
+                }
                 crate::classic::shell::toast(cx, "Image copied", "", 0);
             }
             None => crate::classic::shell::toast(cx, "Couldn't copy image", "", 3),
@@ -376,10 +455,22 @@ fn media_items(items: &mut Vec<Item>, seed: u64, video: Option<String>, name: St
     }
 }
 
-/// Image / video outside a post (media viewer, DM photos): save, copy, open.
+/// Image / video outside a post (media viewer, shared media): save, copy, open in a horizontal row.
 pub fn media_menu(cx: &mut App, pos: Point<Pixels>, seed: u64, video: Option<String>, name: &str) {
+    let image = crate::classic::images::original(seed);
+    let name = format!("instagram_{name}");
     let mut items = Vec::new();
-    media_items(&mut items, seed, video, format!("instagram_{name}"), None);
+    if let Some(v) = video.clone() {
+        items.push(item("Save", move |cx| save_video(cx, v, name)).icon("download"));
+    } else if let Some(u) = image.clone() {
+        items.push(item("Save", move |cx| save_image(cx, u, name)).icon("download"));
+    }
+    if let Some(u) = image.clone() {
+        items.push(item("Copy", move |cx| copy_image(cx, u)).icon("copy"));
+    }
+    if let Some(u) = video.or(image) {
+        items.push(item("Open", move |cx| cx.open_url(&u)).icon("external-link"));
+    }
     crate::classic::shell::context_menu(cx, pos, items);
 }
 

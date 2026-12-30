@@ -1,0 +1,39 @@
+name: Linux smoke build
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/linux-build.yml'
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - 'crates/**'
+      - 'vendor/**'
+      - 'packaging/linux/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux desktop and media dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libxkbcommon-dev pkg-config \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
+            python3-gi gir1.2-gtk-4.0 gir1.2-webkit-6.0
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: WebKit host guards (no account or display)
+        run: /usr/bin/python3 -B crates/net/tests/webkit_host_test.py
+      - run: cargo test --locked -p net --features linux-media --lib
+      - run: cargo test --locked -p app --features linux-feed,demo --bin app
+      - name: Bundle smoke build
+        run: |
+          bash packaging/linux/package.sh
+          gzip -t target/dist/taqueria-*.tar.gz

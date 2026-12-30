@@ -566,7 +566,8 @@ impl Render for ReelsView {
         let rail = self.rail.value();
 
         // The column: the current reel and its neighbours, sliding with `rail`.
-        let mut column = div().relative().w(px(w)).h(px(h)).overflow_hidden().rounded(if ui::ink::theme::hosting() { gpui_kit::px(12.) } else { radius::MD });
+        let corners = if ui::ink::theme::hosting() { gpui_kit::px(12.) } else { radius::MD };
+        let mut column = div().relative().w(px(w)).h(px(h)).overflow_hidden().rounded(corners);
         for i in self.index.saturating_sub(1)..(self.index + 2).min(self.posts.len()) {
             let q = self.posts[i].clone();
             let top = (i as f32 - rail) * (h + GAP);
@@ -583,7 +584,7 @@ impl Render for ReelsView {
                 .top(px(top))
                 .w(px(w))
                 .h(px(h))
-                .rounded(if ui::ink::theme::hosting() { gpui_kit::px(12.) } else { radius::MD })
+                .rounded(corners)
                 .overflow_hidden()
                 .bg(gpui_kit::black())
                 .on_mouse_down(gpui_kit::MouseButton::Right, {
@@ -591,8 +592,8 @@ impl Render for ReelsView {
                     move |e, _, cx| crate::classic::ctxmenu::post_menu(cx, e.position, &post)
                 });
             card = match frame.clone().filter(|_| current).or_else(|| crate::classic::media::still(cx, &Self::key(&q))) {
-                Some(img) => card.child(gpui_kit::img(gpui_kit::ImageSource::Render(img)).size_full().object_fit(gpui_kit::ObjectFit::Cover)),
-                None => card.child(photo(ElementId::NamedInteger("reel-still".into(), q.id), q.image_seed, w, h)),
+                Some(img) => card.child(gpui_kit::img(gpui_kit::ImageSource::Render(img)).size_full().rounded(corners).object_fit(gpui_kit::ObjectFit::Cover)),
+                None => card.child(photo(ElementId::NamedInteger("reel-still".into(), q.id), q.image_seed, w, h).radius(corners)),
             };
             if current {
                 // Closed, a caption is about two lines and "… more", like on Instagram.
@@ -618,13 +619,15 @@ impl Render for ReelsView {
                         d.child(div().absolute().inset_0().flex().items_center().justify_center().child(div().size(px(64.)).rounded(radius::FULL).bg(gpui_kit::hsla(0., 0., 0., 0.4)).flex().items_center().justify_center().child(icon("play", 30., white))))
                     })
                     // A whole caption reaches up over the video: darken it so the text reads.
-                    .when(open, |d| d.child(div().absolute().inset_0().bg(gpui_kit::hsla(0., 0., 0., 0.5))))
+                    .when(open, |d| d.child(div().absolute().inset_0().rounded(corners).bg(gpui_kit::hsla(0., 0., 0., 0.5))))
                     .child(
                         div()
                             .absolute()
                             .left_0()
                             .right_0()
                             .bottom_0()
+                            .rounded_bl(corners)
+                            .rounded_br(corners)
                             .px_4()
                             .pb_4()
                             .pt_12()
@@ -762,7 +765,8 @@ impl Render for ReelsView {
                     .child(
                         div()
                             .id("reel-volume")
-                            .w(px(56.))
+                            .w(px(68.))
+                            .px(px(6.))
                             .h(px(16.))
                             .flex()
                             .items_center()

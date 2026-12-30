@@ -24,6 +24,8 @@ pub const INBOX_PAGE: Op = ("IGDThreadListOffMsysPaginationQuery", "294618582167
 pub const THREAD_MESSAGES: Op = ("IGDMessageListOffMsysQuery", "29008944932098151", false);
 /// What instagram.com runs when a chat opens; its answer carries the newest messages. The message
 /// list above gets rate limited per account long before this does, so the newest page comes from here.
+const ANCHOR_BEFORE: Op = ("IGDMessageListAnchorMessageRangeBeforeOffMsysQuery", "29975479488755992", false);
+const ANCHOR_AFTER: Op = ("IGDMessageListAnchorMessageRangeAfterOffMsysQuery", "28642502695423918", false);
 pub const THREAD_DETAIL: Op = ("IGDThreadDetailQuery", "29373939912287140", false);
 pub const PROFILE_POSTS: Op = ("PolarisProfilePostsQuery", "29193435673644836", false);
 /// Someone's note (`variables: {user_id}` → `xdt_get_inbox_tray_items`), from the profile's note bubble.
@@ -61,6 +63,8 @@ pub const STICKERS: Op = ("IGDComposerRichContentStickersV2Query", "277935081569
 pub const ANIMATED_SEND: Op = ("IGDirectAnimatedMediaSendMutation", "28875993872054115", false);
 pub const REELS: Op = ("PolarisClipsTabDesktopPaginationQuery", "29520951424206923", false);
 pub const COLLECTIONS: Op = ("PolarisSavedCollectionPickerQuery", "29115677831365401", false);
+pub const PIN_MESSAGE: Op = ("useIGDPinMessageOffMsysMutation", "27027218840244998", false);
+pub const UNPIN_MESSAGE: Op = ("useIGDUnpinMessageOffMsysMutation", "26919110827778778", false);
 pub const PIN_THREAD: Op = ("useIGDPinThreadMutation", "26491513390471063", false);
 pub const UNPIN_THREAD: Op = ("useIGDUnpinThreadMutation", "26719492947719993", false);
 pub const MUTE_THREAD: Op = ("useIGDMuteThreadMutation", "27113115288379422", false);
@@ -161,6 +165,7 @@ pub struct Post {
     /// Same for the share count (`share_count_disabled`), which is left out then.
     pub shares_hidden: bool,
     pub has_liked: bool,
+    pub has_saved: Option<bool>,
     pub taken_at: i64,
     /// 1 image, 2 video, 8 carousel.
     pub media_type: u8,
@@ -173,6 +178,8 @@ pub struct Post {
     pub is_verified: bool,
     /// Playable MP4 for videos and reels (`video_versions[0]`; a carousel's first video slide).
     pub video_url: Option<String>,
+    /// Story music sticker attribution: `(title, artist)` when present.
+    pub audio: Option<(String, Option<String>)>,
 }
 
 /// A person in a list (likers, followers, search results).
@@ -936,6 +943,29 @@ impl Client {
         Ok(collect_media(&self.rest_get(&path)?["items"]))
     }
 
+    /// One saved page with explicit pagination. Missing page metadata is not proof that the list ended.
+    pub fn saved_page(&self, collection: Option<&str>, after: Option<&str>) -> Result<Page<Post>, String> {
+        let mut path = match collection {
+            Some(id) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => format!("/api/v1/feed/collection/{id}/posts/"),
+            Some(_) => return Err("bad collection id".into()),
+            None => "/api/v1/feed/saved/posts/".to_owned(),
+        };
+        if let Some(after) = after {
+            path.push_str("?max_id=");
+            path.push_str(&url_component(after));
+        }
+        let v = self.rest_get(&path)?;
+        let items = v["items"].as_array().ok_or("saved posts: missing items")?.iter()
+            .map(|item| parse_post(&item["media"]).filter(|p| !p.pk.is_empty()).ok_or("saved posts: unrecognized item"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let next_cursor = match v["more_available"].as_bool() {
+            Some(false) => None,
+            Some(true) => Some(v["next_max_id"].as_str().filter(|s| !s.is_empty()).ok_or("saved posts: missing next cursor")?.to_owned()),
+            None => return Err("saved posts: missing page metadata".into()),
+        };
+        Ok(Page { items, next_cursor })
+    }
+
     /// Your saved collections: (id, name, cover image).
     pub fn collections(&self) -> Result<Vec<(String, String, Option<Image>)>, String> {
         let v = self.call(COLLECTIONS, &json!({ "first": 50 }))?;
@@ -964,6 +994,16 @@ impl Client {
         } else {
             Err(v["message"].as_str().map(str::to_owned).unwrap_or_else(|| format!("HTTP {}", r.status)))
         }
+    }
+
+    pub fn set_message_pin(&self, thread_fbid: &str, message_id: &str, pin: bool) -> Result<Vec<String>, String> {
+        let mut vars = json!({ "thread_fbid": thread_fbid, "message_id": message_id });
+        if pin { vars["should_replace_oldest_pin"] = false.into(); }
+        let op = if pin { PIN_MESSAGE } else { UNPIN_MESSAGE };
+        let field = if pin { "xig_direct_pin_message" } else { "xig_direct_unpin_message" };
+        let response = self.call(op, &vars)?;
+        parse_message_pin_ids(&response["data"][field]["pinned_messages"])
+            .ok_or_else(|| "Instagram did not return the updated message pins".to_owned())
     }
 
     pub fn pin_thread(&self, thread_fbid: &str, on: bool) -> Result<(), String> {
@@ -1332,8 +1372,16 @@ impl Client {
     /// a cursor this returned. The page size is Instagram's own (20), whatever `first` says.
     pub fn messages_page(&self, thread_id: &str, after: Option<&str>) -> Result<(Vec<DirectMessage>, Option<String>), String> {
         let Some(a) = after else {
-            // The newest page, exactly as the website asks for it (captured from instagram.com).
-            let vars = json!({
+            return Ok(parse_messages_page(&self.thread_detail(thread_id)?));
+        };
+        let vars = json!({ "id": thread_id, "first": 20, "after": a, "__relay_internal__pv__IGDInitialMessagePageCountrelayprovider": 20 });
+        let v = self.call(THREAD_MESSAGES, &vars)?;
+        Ok(parse_messages_page(&v))
+    }
+
+    fn thread_detail(&self, thread_id: &str) -> Result<Value, String> {
+        // The newest page, exactly as Instagram Web requests it.
+        let vars = json!({
                 "min_uq_seq_id": null,
                 "thread_fbid": thread_id,
                 "__relay_internal__pv__IGDEnableOffMsysChatThemesQErelayprovider": false,
@@ -1342,11 +1390,40 @@ impl Client {
                 "__relay_internal__pv__IGDHideSeenWhenReadReceiptsOffGKrelayprovider": false,
                 "__relay_internal__pv__IGDSafetyNoticesWebEnabledrelayprovider": true,
             });
-            return Ok(parse_messages_page(&self.call(THREAD_DETAIL, &vars)?));
-        };
-        let vars = json!({ "id": thread_id, "first": 20, "after": a, "__relay_internal__pv__IGDInitialMessagePageCountrelayprovider": 20 });
-        let v = self.call(THREAD_MESSAGES, &vars)?;
-        Ok(parse_messages_page(&v))
+        self.call(THREAD_DETAIL, &vars)
+    }
+
+    pub fn messages_page_with_pins(&self, thread_id: &str) -> Result<(Vec<DirectMessage>, Option<String>, Option<Vec<PinnedMessage>>), String> {
+        let response = self.thread_detail(thread_id)?;
+        let (messages, next) = parse_messages_page(&response);
+        Ok((messages, next, find_field(&response["data"], "as_ig_direct_thread").and_then(parse_pinned_messages)))
+    }
+
+    pub fn messages_around(&self, node_id: &str, message_id: &str) -> Result<MessageContext<DirectMessage>, String> {
+        std::thread::scope(|scope| {
+            let older = scope.spawn(|| self.anchor_page(node_id, message_id, AnchorDirection::Older, None));
+            let newer = self.anchor_page(node_id, message_id, AnchorDirection::Newer, None);
+            let (mut messages, older_cursor) = older.join().map_err(|_| "Message context request failed".to_owned())??;
+            let (newer, newer_cursor) = newer?;
+            messages.extend(newer);
+            if !messages.iter().any(|message| message.id == message_id) {
+                return Err("Instagram did not return the anchored message".into());
+            }
+            let mut seen = std::collections::HashSet::new();
+            messages.retain(|message| seen.insert(message.id.clone()));
+            messages.sort_by_key(|message| message.timestamp_ms);
+            Ok(MessageContext { messages, older_cursor, newer_cursor })
+        })
+    }
+
+    pub fn anchor_page(&self, node_id: &str, message_id: &str, direction: AnchorDirection, cursor: Option<&str>) -> Result<(Vec<DirectMessage>, Option<String>), String> {
+        let (op, field, vars) = anchor_request(node_id, message_id, direction, cursor);
+        let response = self.call(op, &vars)?;
+        let connection = find_field(&response["data"], field).ok_or("Instagram did not return the message range")?;
+        let mut messages: Vec<_> = edges(connection).filter_map(direct_message).collect();
+        messages.sort_by_key(|message| message.timestamp_ms);
+        let next = anchor_cursor(connection, direction).filter(|next| Some(next.as_str()) != cursor);
+        Ok((messages, next))
     }
 
     pub fn my_posts(&self, after: Option<&str>) -> Result<Page<Post>, String> {
@@ -1598,6 +1675,14 @@ fn parse_comments_bloks(s: &str) -> Vec<MyComment> {
         .collect()
 }
 
+/// Audio attribution on a story frame (`story_music_stickers[0].music_asset_info`).
+pub fn parse_story_audio(m: &Value) -> Option<(String, Option<String>)> {
+    let info = &m["story_music_stickers"].as_array()?.first()?["music_asset_info"];
+    let title = info["title"].as_str().map(str::trim).filter(|t| !t.is_empty())?.to_owned();
+    let artist = info["display_artist"].as_str().map(str::trim).filter(|a| !a.is_empty()).map(str::to_owned);
+    Some((title, artist))
+}
+
 pub fn parse_post(m: &Value) -> Option<Post> {
     let id = m["id"].as_str()?.to_owned();
     let slides: Vec<Image> = m["carousel_media"].as_array().into_iter().flatten().filter_map(best_image).collect();
@@ -1617,6 +1702,7 @@ pub fn parse_post(m: &Value) -> Option<Post> {
         likes_hidden: m["like_and_view_counts_disabled"].as_bool().unwrap_or(false),
         shares_hidden: m["share_count_disabled"].as_bool().unwrap_or(false),
         has_liked: m["has_liked"].as_bool().unwrap_or(false),
+        has_saved: m["has_saved"].as_bool(),
         taken_at: m["taken_at"].as_i64().unwrap_or(0),
         media_type: m["media_type"].as_u64().unwrap_or(1) as u8,
         image,
@@ -1624,6 +1710,7 @@ pub fn parse_post(m: &Value) -> Option<Post> {
         slides,
         is_verified: m["user"]["is_verified"].as_bool().unwrap_or(false),
         video_url: video_url(m).or_else(|| m["carousel_media"].as_array().into_iter().flatten().find_map(video_url)),
+        audio: parse_story_audio(m),
     })
 }
 
@@ -2174,18 +2261,136 @@ pub fn parse_messages(v: &Value) -> Vec<DirectMessage> {
 /// Messages plus the cursor of the older page. Like the inbox, `has_next_page` can say `false` while
 /// older messages exist, so any `end_cursor` on a non-empty page is followed; an empty page ends it.
 pub fn parse_messages_page(v: &Value) -> (Vec<DirectMessage>, Option<String>) {
-    // The message list hangs off whichever root field the query selects; find `slide_messages`.
-    fn find<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
-        match v {
-            Value::Object(m) => m.get(key).or_else(|| m.values().find_map(|x| find(x, key))),
-            Value::Array(a) => a.iter().find_map(|x| find(x, key)),
-            _ => None,
-        }
-    }
-    let Some(conn) = find(v, "slide_messages") else { return (Vec::new(), None) };
+    let Some(conn) = find_field(v, "slide_messages") else { return (Vec::new(), None) };
     let messages: Vec<DirectMessage> = edges(conn).filter_map(direct_message).collect();
     let next = conn["page_info"]["end_cursor"].as_str().filter(|c| !c.is_empty() && !messages.is_empty()).map(str::to_owned);
     (messages, next)
+}
+
+fn find_field<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+    match v {
+        Value::Object(m) => m.get(key).or_else(|| m.values().find_map(|x| find_field(x, key))),
+        Value::Array(a) => a.iter().find_map(|x| find_field(x, key)),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PinnedMessage {
+    pub id: String,
+    pub text: Option<String>,
+    pub thumbnail: Option<String>,
+}
+
+fn parse_pinned_messages(thread: &Value) -> Option<Vec<PinnedMessage>> {
+    let metadata = thread["pinned_messages_metadata"].as_array();
+    thread["pinned_messages"].as_array()?.iter().filter(|pin| !pin.is_null()).map(|pin| {
+        let id = s(&pin["message_id"]);
+        if id.is_empty() { return None; }
+        let meta = metadata.and_then(|items| items.iter().find(|item| s(&item["message_id"]) == id));
+        let hidden = [meta.map(|item| &item["tombstone_reason"]), Some(&pin["tombstone_reason"])].into_iter().flatten()
+            .any(|value| value.as_str().is_some_and(|reason| !matches!(reason, "" | "NONE" | "UNSPECIFIED")));
+        let content = &pin["content"];
+        let kind = content["__typename"].as_str().unwrap_or_default();
+        let label = match kind {
+            "SlideMessageImageContent" => Some("Photo"),
+            "SlideMessageVideosContent" => Some("Video"),
+            "SlideMessageMultiMediaContent" => Some("Media"),
+            "SlideMessageAnimatedMediaContent" => Some(if content["animated_media"][0]["is_sticker"].as_bool() == Some(true) { "Sticker" } else { "GIF" }),
+            "SlideMessageAudiosContent" => Some("Voice message"),
+            "SlideMessageXMAContent" => Some("Attachment"),
+            other if other.contains("Sticker") => Some("Sticker"),
+            _ => None,
+        };
+        let text = if hidden { Some("This content is unavailable.".into()) } else {
+            content["text_body"].as_str().or_else(|| pin["text_body"].as_str()).filter(|text| !text.trim().is_empty()).or(label).map(str::to_owned)
+        };
+        let thumbnail = (!hidden).then(|| {
+            let image = &content["xma"]["xmaPreviewImage"];
+            ["imageAttachments", "videoAttachments", "multiMediaAttachments", "animated_media"].into_iter()
+                .find_map(|key| content[key][0]["preview_cdn_url"].as_str())
+                .or_else(|| image["url"].as_str()).or_else(|| image["fallback_url"].as_str())
+                .or_else(|| content["stickerPreviewUrl"].as_str()).filter(|url| url.starts_with("https://")).map(str::to_owned)
+        }).flatten();
+        Some(PinnedMessage { id, text, thumbnail })
+    }).collect()
+}
+
+#[test]
+fn pinned_previews_do_not_require_the_message_history_page() {
+    let thread = json!({
+        "pinned_messages": [
+            {"message_id":"old", "content":{"__typename":"SlideMessageText", "text_body":"Original pinned text"}},
+            {"message_id":"photo", "content":{"__typename":"SlideMessageImageContent", "imageAttachments":[{"preview_cdn_url":"https://example.com/photo.jpg"}]}},
+            {"message_id":"hidden", "content":{"text_body":"Do not show"}},
+        ],
+        "pinned_messages_metadata":[{"message_id":"hidden","tombstone_reason":"HIDDEN"}]
+    });
+    let pins = parse_pinned_messages(&thread).unwrap();
+    assert_eq!(pins[0].text.as_deref(), Some("Original pinned text"));
+    assert_eq!(pins[1].text.as_deref(), Some("Photo"));
+    assert_eq!(pins[1].thumbnail.as_deref(), Some("https://example.com/photo.jpg"));
+    assert_eq!(pins[2].text.as_deref(), Some("This content is unavailable."));
+}
+
+#[derive(Clone, Copy)]
+pub enum AnchorDirection { Older, Newer }
+
+pub struct MessageContext<T> {
+    pub messages: Vec<T>,
+    pub older_cursor: Option<String>,
+    pub newer_cursor: Option<String>,
+}
+
+fn anchor_request(node: &str, message: &str, direction: AnchorDirection, cursor: Option<&str>) -> (Op, &'static str, Value) {
+    let older = matches!(direction, AnchorDirection::Older);
+    let (op, field) = if older { (ANCHOR_AFTER, "slide_messages_after") } else { (ANCHOR_BEFORE, "slide_messages_before") };
+    (op, field, json!({
+        "id": node, "after": if older { cursor } else { None }, "before": if older { None } else { cursor },
+        "first": older.then_some(20), "last": (!older).then_some(20),
+        "include_edge_message": (!older).then_some(true), "is_anchor_message": true,
+        "newer_than_message_id": (!older).then_some(message), "older_than_message_id": older.then_some(message),
+        "__relay_internal__pv__IGDStoryReplyGroupingEnabledrelayprovider": false,
+    }))
+}
+
+fn anchor_cursor(connection: &Value, direction: AnchorDirection) -> Option<String> {
+    let (more, cursor) = match direction {
+        AnchorDirection::Older => ("has_next_page", "end_cursor"),
+        AnchorDirection::Newer => ("has_previous_page", "start_cursor"),
+    };
+    let info = &connection["page_info"];
+    (info[more].as_bool() != Some(false)).then(|| info[cursor].as_str()).flatten()
+        .filter(|cursor| !cursor.is_empty()).map(str::to_owned)
+}
+
+#[test]
+fn anchor_pages_use_the_correct_cursor_in_each_direction() {
+    let (_, _, older) = anchor_request("thread", "pin", AnchorDirection::Older, Some("old"));
+    let (_, _, newer) = anchor_request("thread", "pin", AnchorDirection::Newer, Some("new"));
+    assert_eq!(older["after"], "old");
+    assert_eq!(older["older_than_message_id"], "pin");
+    assert_eq!(newer["before"], "new");
+    assert_eq!(newer["newer_than_message_id"], "pin");
+    let connection = json!({"page_info":{"has_next_page":true,"end_cursor":"old","has_previous_page":true,"start_cursor":"new"}});
+    assert_eq!(anchor_cursor(&connection, AnchorDirection::Older).as_deref(), Some("old"));
+    assert_eq!(anchor_cursor(&connection, AnchorDirection::Newer).as_deref(), Some("new"));
+    assert_eq!(anchor_cursor(&json!({"page_info":{"has_next_page":false,"end_cursor":"end"}}), AnchorDirection::Older), None);
+}
+
+fn parse_message_pin_ids(value: &Value) -> Option<Vec<String>> {
+    value.as_array()?.iter().map(|pin| {
+        let id = s(&pin["message_id"]);
+        (!id.is_empty()).then_some(id)
+    }).collect()
+}
+
+#[test]
+fn message_pins_distinguish_missing_data_from_empty_list() {
+    assert_eq!(parse_message_pin_ids(&Value::Null), None);
+    assert_eq!(parse_message_pin_ids(&json!([])), Some(vec![]));
+    assert_eq!(parse_message_pin_ids(&json!([{"message_id":"123456789012345678901234567890"}])), Some(vec!["123456789012345678901234567890".into()]));
+    assert_eq!(parse_message_pin_ids(&json!([{"id":"relay-only"}])), None);
 }
 
 /// `"123"` or `123` → 123.
@@ -2198,6 +2403,12 @@ fn num(v: &Value) -> Option<i64> {
 /// (`audio_attachments[]`), sticker/share XMAs (`preview_url`), `…AdminText` (log lines).
 fn direct_message(n: &Value) -> Option<DirectMessage> {
     let c = &n["content"];
+    let kind = c["__typename"].as_str().unwrap_or_default();
+    let raven = kind.starts_with("SlideMessageRaven");
+    // Instagram Web's EphemeralMediaViewMode: READ_ONCE=0, REPLAYABLE=1, PERMANENT=2.
+    // Keep unknown modes conservative. Only permanent Raven attachments are ordinary media.
+    let view_mode = num(&c["view_mode"]);
+    let view_once = (raven && view_mode != Some(2)).then_some(view_mode == Some(1));
     let size = |x: &Value, url: &Value| {
         let url = url.as_str().filter(|u| !u.is_empty())?;
         Some((url.to_owned(), num(&x["preview_width"]).unwrap_or(0) as u32, num(&x["preview_height"]).unwrap_or(0) as u32))
@@ -2218,7 +2429,26 @@ fn direct_message(n: &Value) -> Option<DirectMessage> {
     };
     // `is_quoted`: the card is what this replies to (a repost, a story…), not what was sent.
     let quoted = c["xma"]["is_quoted"].as_bool() == Some(true);
-    let media = if quoted { None } else { media };
+    let media = if quoted || view_once.is_some() {
+        None
+    } else if raven {
+        // The keep-in-chat variant uses a singular `attachment`, unlike ordinary DM photos.
+        let a = &c["attachment"];
+        let file = a["attachment_cdn_url"].as_str().filter(|url| !url.is_empty());
+        let video = kind.contains("Video") || a["__typename"].as_str().is_some_and(|kind| kind.contains("Video"));
+        let preview = a["preview_cdn_url"].as_str().filter(|url| !url.is_empty());
+        preview.or_else(|| (!video).then_some(file).flatten()).map(|url| DmMedia {
+            url: url.to_owned(),
+            width: num(&a["preview_width"]).and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
+            height: num(&a["preview_height"]).and_then(|n| u32::try_from(n).ok()).unwrap_or(0),
+            video,
+            video_url: video.then_some(file).flatten().map(str::to_owned),
+            fbid: s(&a["attachment_fbid"]),
+            animated: None,
+        })
+    } else {
+        media
+    };
     let text = n["text_body"].as_str().or(c["xma_text_body"].as_str()).filter(|t| !t.is_empty() && media.is_none()).map(str::to_owned);
     let quote = quoted.then(|| {
         let x = &c["xma"];
@@ -2254,7 +2484,7 @@ fn direct_message(n: &Value) -> Option<DirectMessage> {
                 target_url: s(&x["target_url"]),
             }
         }),
-        view_once: s(&c["__typename"]).starts_with("SlideMessageRaven").then(|| num(&c["view_mode"]).unwrap_or(0) != 0),
+        view_once,
         sender_username: s(&user["username"]),
         sender_avatar: s(&user["profile_pic_url"]),
         sender_id: s(&user["id"]),
@@ -2270,12 +2500,28 @@ fn direct_message(n: &Value) -> Option<DirectMessage> {
         // Every other admin line (not reactions, not calls) is a chat event, already worded by Instagram.
         admin: (c["__typename"] == "SlideMessageAdminText" && !c["is_reaction_action_log"].as_bool().unwrap_or(false) && s(&n["content_type"]) != "IG_VIDEO_CALL_XMAT" && !s(&n["content_type"]).ends_with("_LOG_XMAT"))
             .then(|| c["text_fragments"].as_array().into_iter().flatten().filter_map(|f| f["plaintext"].as_str()).collect::<String>())
-            .filter(|t| !t.trim().is_empty()),
+            .filter(|t| !t.trim().is_empty())
+            .map(normalize_admin_text),
     })
+}
+
+fn normalize_admin_text(text: String) -> String {
+    match text.trim() {
+        "आपने एक मैसेज अनपिन किया है." | "आपने एक मैसेज अनपिन किया है" => "You unpinned a message.".to_owned(),
+        "आपने एक मैसेज पिन किया है." | "आपने एक मैसेज पिन किया है" => "You pinned a message.".to_owned(),
+        _ => text,
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn normalizes_hindi_pin_admin_text() {
+        assert_eq!(normalize_admin_text("आपने एक मैसेज अनपिन किया है.".into()), "You unpinned a message.");
+        assert_eq!(normalize_admin_text("आपने एक मैसेज पिन किया है.".into()), "You pinned a message.");
+        assert_eq!(normalize_admin_text("You pinned a message.".into()), "You pinned a message.");
+    }
+
     #[test]
     fn follow_page_reads_users_and_cursor() {
         let v = json!({"users":[{"pk":"5","username":"a"},{"pk":"6","username":"b"}],"next_max_id":"50"});
@@ -2431,6 +2677,25 @@ mod tests {
     }
 
     #[test]
+    fn kept_raven_photo_is_media_not_a_view_twice_placeholder() {
+        for (mode, expected) in [(json!(2), None), (json!("2"), None), (json!(1), Some(true)), (json!(0), Some(false)), (json!(null), Some(false))] {
+            let msg = direct_message(&json!({"id":"1", "content": {
+                "__typename":"SlideMessageRavenImageContent", "view_mode":mode,
+                "attachment":{"preview_cdn_url":"https://a.fbcdn.net/preview.jpg", "preview_width":200, "preview_height":350, "attachment_fbid":"99"},
+                "attachments":[{"preview_cdn_url":"https://a.fbcdn.net/not-the-raven-preview.jpg"}]
+            }})).unwrap();
+            assert_eq!(msg.view_once, expected);
+            if expected.is_none() {
+                let media = msg.media.unwrap();
+                assert_eq!((media.url.as_str(), media.width, media.height, media.fbid.as_str()), ("https://a.fbcdn.net/preview.jpg", 200, 350, "99"));
+                assert!(!media.video);
+            } else {
+                assert!(msg.media.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn dm_shares_stickers_and_view_once_parse() {
         let msgs = json!({"slide_messages":{"edges":[
             {"node":{"id":"s","content_type":"MESSAGE_INLINE_SHARE","timestamp_ms":1,"content":{"__typename":"SlideMessageXMAContent","xma_text_body":"cap",
@@ -2498,6 +2763,26 @@ mod tests {
         assert_eq!(parse_note(&tray(music)).as_deref(), Some("\u{266B} Song · Band"));
         assert_eq!(parse_note(&tray(Value::Null)), None);
         assert_eq!(parse_note(&json!({"data":{"xdt_get_inbox_tray_items":{"inbox_tray_items":[]}}})), None);
+    }
+
+    #[test]
+    fn parses_story_music_sticker_audio() {
+        let item = json!({
+            "story_music_stickers": [{
+                "music_asset_info": {
+                    "title": "HEALER",
+                    "display_artist": "Ultio",
+                    "should_mute_audio": false
+                }
+            }]
+        });
+        assert_eq!(parse_story_audio(&item), Some(("HEALER".into(), Some("Ultio".into()))));
+
+        let no_artist = json!({
+            "story_music_stickers": [{ "music_asset_info": { "title": "HEALER", "display_artist": "" } }]
+        });
+        assert_eq!(parse_story_audio(&no_artist), Some(("HEALER".into(), None)));
+        assert_eq!(parse_story_audio(&json!({})), None);
     }
 
     #[test]

@@ -55,8 +55,13 @@ struct Registry {
     explore_cursor: Option<String>,
     /// Lumen message id → Instagram message id (reactions).
     msgs: HashMap<u64, String>,
+    message_pins: HashMap<u64, Vec<api::PinnedMessage>>,
+    pin_revision: HashMap<u64, u64>,
     /// (story user, segment) → (reel id, frame), for the seen mutation.
     frames: HashMap<(u64, usize), (String, api::Post)>,
+    story_cache: HashMap<u64, (std::time::Instant, Story)>,
+    /// `(byte_len, hash, mime)` → `(uploaded_at, attachment_fbid)` so duplicate sends skip re-uploading.
+    uploaded_fbids: HashMap<(u64, u64, String), (std::time::Instant, String)>,
     /// Where the feed continues; `None` once Instagram says there's no more.
     feed_cursor: Option<String>,
     /// After the timeline ends the feed keeps going with Explore posts, like Instagram's suggested
@@ -241,6 +246,10 @@ impl InstagramDataSource {
 
     /// `other`: who to credit when a message carries no sender details (the 1:1 partner).
     pub fn messages_from(&self, thread: u64, other: u64, viewer_fbid: &str, msgs: &[api::DirectMessage]) -> Vec<Message> {
+        self.convert_messages(thread, other, viewer_fbid, msgs, true)
+    }
+
+    fn convert_messages(&self, thread: u64, other: u64, viewer_fbid: &str, msgs: &[api::DirectMessage], update_newest: bool) -> Vec<Message> {
         // Log lines aren't bubbles, and neither is an entry with nothing to show (Instagram's own
         // chat skips those too; they used to read "Sent an attachment").
         let empty = |m: &api::DirectMessage| {
@@ -250,7 +259,7 @@ impl InstagramDataSource {
         {
             let mut reg = self.reg.lock().unwrap();
             reg.msgs.extend(msgs.iter().map(|m| (msg_id(&m.id), m.id.clone())));
-            if let (Some(t), Some(m)) = (reg.threads.get_mut(&thread), msgs.iter().max_by_key(|m| m.timestamp_ms)) {
+            if update_newest && let (Some(t), Some(m)) = (reg.threads.get_mut(&thread), msgs.iter().max_by_key(|m| m.timestamp_ms)) {
                 t.newest = m.id.clone();
             }
         }
@@ -439,6 +448,9 @@ impl InstagramDataSource {
     fn feed_page(&self, cursor: Option<&str>) -> Result<Vec<Post>, String> {
         let raw = self.client.feed_raw(cursor)?;
         let page = api::parse_feed(&raw);
+        if cursor.is_none() && !page.items.is_empty() {
+            save_cache("feed", &raw);
+        }
         self.reg.lock().unwrap().feed_cursor = page.next_cursor.clone();
         let posts: Vec<Post> = page.items.iter().filter_map(|p| self.post(p)).collect();
         let mut reg = self.reg.lock().unwrap();
@@ -642,8 +654,17 @@ impl DataSource for InstagramDataSource {
 
     fn messages_page(&self, thread: &Thread) -> (Vec<Message>, Option<String>) {
         let Some((fbid, viewer)) = self.thread_ids(thread.id) else { return (Vec::new(), None) };
-        match self.client.messages_page(&fbid, None) {
-            Ok((m, next)) => (self.messages_from(thread.id, thread.user, &viewer, &m), next),
+        let revision = self.reg.lock().unwrap().pin_revision.get(&thread.id).copied().unwrap_or(0);
+        match self.client.messages_page_with_pins(&fbid) {
+            Ok((m, next, pins)) => {
+                if let Some(pins) = pins {
+                    let mut reg = self.reg.lock().unwrap();
+                    if reg.pin_revision.get(&thread.id).copied().unwrap_or(0) == revision {
+                        reg.message_pins.insert(thread.id, pins);
+                    }
+                }
+                (self.messages_from(thread.id, thread.user, &viewer, &m), next)
+            }
             Err(e) => {
                 eprintln!("[live] messages: {e}");
                 (Vec::new(), None)
@@ -689,6 +710,14 @@ impl DataSource for InstagramDataSource {
         })
     }
 
+    fn cached_feed(&self) -> Vec<Post> {
+        let Some(path) = cache_path(&crate::settings::account(), "feed") else { return Vec::new() };
+        let recent = std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+            .and_then(|at| at.elapsed().ok()).is_some_and(|age| age < std::time::Duration::from_secs(5 * 60));
+        if !recent { return Vec::new(); }
+        load_cache("feed").map(|raw| calm(api::parse_feed(&raw).items.iter().filter_map(|post| self.post(post)).collect())).unwrap_or_default()
+    }
+
     fn cached_threads(&self) -> Vec<Thread> {
         load_cache("inbox").map(|v| self.threads_from_raw(&v, false).0).unwrap_or_default()
     }
@@ -732,6 +761,10 @@ impl DataSource for InstagramDataSource {
     }
 
     fn call_start(&self, thread: &Thread, video: bool) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        if !std::env::args().any(|arg| arg == "--experimental-calls") {
+            return Err("To try Linux calls, launch the shared shell with --experimental-calls.".into());
+        }
         let (fbid, _) = self.thread_ids(thread.id).ok_or("chat not loaded from Instagram")?;
         self.client.net().call_start(&fbid, video);
         Ok(())
@@ -967,7 +1000,27 @@ impl DataSource for InstagramDataSource {
 
     fn send_photo(&self, thread: &Thread, bytes: &[u8], filename: &str, mime: &str) -> Result<(), String> {
         let t = self.thread(thread.id).map_err(|_| "Send a text message first to start this chat".to_owned())?;
+        let key = (bytes.len() as u64, hash_bytes(bytes), mime.to_owned());
+        let cached = {
+            let mut reg = self.reg.lock().unwrap();
+            let ttl = std::time::Duration::from_secs(600);
+            reg.uploaded_fbids.retain(|_, (at, _)| at.elapsed() < ttl);
+            reg.uploaded_fbids.get(&key).map(|(_, id)| id.clone())
+        };
+        if let Some(id) = cached {
+            if self.client.send_attachment(&t.fbid, &id, None).is_ok() {
+                return Ok(());
+            }
+            self.reg.lock().unwrap().uploaded_fbids.remove(&key);
+        }
         let id = self.client.upload_attachment(bytes, filename, mime, None)?;
+        {
+            let mut reg = self.reg.lock().unwrap();
+            if reg.uploaded_fbids.len() >= 64 {
+                reg.uploaded_fbids.clear();
+            }
+            reg.uploaded_fbids.insert(key, (std::time::Instant::now(), id.clone()));
+        }
         self.client.send_attachment(&t.fbid, &id, None).map(drop)
     }
 
@@ -978,6 +1031,12 @@ impl DataSource for InstagramDataSource {
     }
 
     fn story_of(&self, user: u64) -> Option<Story> {
+        let ttl = std::time::Duration::from_secs(30);
+        {
+            let mut reg = self.reg.lock().unwrap();
+            reg.story_cache.retain(|_, (at, _)| at.elapsed() < ttl);
+            if let Some((_, story)) = reg.story_cache.get(&user) { return Some(story.clone()); }
+        }
         let pk = self.user_pk_of(user).ok()?;
         let f = self.client.story_reel(&pk).map_err(|e| eprintln!("[live] story: {e}")).ok().filter(|f| !f.is_empty())?;
         let mut reg = self.reg.lock().unwrap();
@@ -986,14 +1045,17 @@ impl DataSource for InstagramDataSource {
         for (i, p) in shown.iter().enumerate() {
             reg.frames.insert((user, i), (pk.clone(), (*p).clone()));
         }
-        Some(Story {
+        let story = Story {
             user,
             seen: false,
             segments: shown.iter().filter_map(|p| p.image.as_ref()).map(image_seed).collect(),
             videos: shown.iter().map(|p| p.video_url.clone()).collect(),
+            audio: shown.iter().map(|p| p.audio.clone()).collect(),
             liked: shown.iter().map(|p| p.has_liked).collect(),
             close: false,
-        })
+        };
+        reg.story_cache.insert(user, (std::time::Instant::now(), story.clone()));
+        Some(story)
     }
 
     fn reels(&self, more: bool) -> Vec<Post> {
@@ -1054,7 +1116,7 @@ impl DataSource for InstagramDataSource {
             eprintln!("[live] archive day: {e}");
             Vec::new()
         });
-        posts.iter().filter_map(|p| Some(crate::data::ArchivedStory { id: p.id.clone(), image: image_seed(p.image.as_ref()?), at: p.taken_at, video: p.video_url.clone() })).collect()
+        posts.iter().filter_map(|p| Some(crate::data::ArchivedStory { id: p.id.clone(), image: image_seed(p.image.as_ref()?), at: p.taken_at, video: p.video_url.clone(), audio: p.audio.clone() })).collect()
     }
 
     fn story_frames(&self, reel: &str) -> Option<(u64, Vec<crate::data::ArchivedStory>)> {
@@ -1066,7 +1128,7 @@ impl DataSource for InstagramDataSource {
             p if p.username.is_empty() => self.reg.lock().unwrap().pks.iter().find(|(_, pk)| pk.as_str() == reel).map_or(0, |(u, _)| *u),
             p => self.reg.lock().unwrap().user_pk(&p.username, "", &p.avatar_url, &p.user_id),
         };
-        let frames = posts.iter().filter_map(|p| Some(crate::data::ArchivedStory { id: p.id.clone(), image: image_seed(p.image.as_ref()?), at: p.taken_at, video: p.video_url.clone() })).collect();
+        let frames = posts.iter().filter_map(|p| Some(crate::data::ArchivedStory { id: p.id.clone(), image: image_seed(p.image.as_ref()?), at: p.taken_at, video: p.video_url.clone(), audio: p.audio.clone() })).collect();
         Some((owner, frames))
     }
 
@@ -1096,6 +1158,54 @@ impl DataSource for InstagramDataSource {
         let mut fields: Vec<(&str, &str)> = vec![("first_name", &f.name), ("username", &f.username), ("biography", &f.bio), ("external_url", &f.website)];
         fields.extend(f.keep.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         self.client.save_profile(&fields)
+    }
+
+    fn message_pins(&self, thread: u64) -> Option<Vec<u64>> {
+        self.reg.lock().unwrap().message_pins.get(&thread).map(|pins| pins.iter().map(|pin| msg_id(&pin.id)).collect())
+    }
+
+    fn messages_around_pin(&self, thread: &Thread, message: u64) -> Option<api::MessageContext<Message>> {
+        let (fbid, viewer) = self.thread_ids(thread.id)?;
+        let id = self.reg.lock().unwrap().message_pins.get(&thread.id)?.iter().find(|pin| msg_id(&pin.id) == message)?.id.clone();
+        match self.client.messages_around(&fbid, &id) {
+            Ok(context) => Some(api::MessageContext {
+                messages: self.convert_messages(thread.id, thread.user, &viewer, &context.messages, false),
+                older_cursor: context.older_cursor,
+                newer_cursor: context.newer_cursor,
+            }),
+            Err(err) => { eprintln!("[pin jump] {err}"); None }
+        }
+    }
+
+    fn pin_history_page(&self, thread: &Thread, message: u64, direction: api::AnchorDirection, cursor: &str) -> Result<(Vec<Message>, Option<String>), String> {
+        let (fbid, viewer) = self.thread_ids(thread.id).ok_or("Instagram thread ID unavailable")?;
+        let id = self.reg.lock().unwrap().msgs.get(&message).cloned().ok_or("Instagram message ID unavailable")?;
+        let (messages, next) = self.client.anchor_page(&fbid, &id, direction, Some(cursor))?;
+        Ok((self.convert_messages(thread.id, thread.user, &viewer, &messages, false), next))
+    }
+
+    fn message_pin_preview(&self, thread: u64, message: u64) -> Option<(Option<String>, Option<String>)> {
+        let reg = self.reg.lock().unwrap();
+        let pin = reg.message_pins.get(&thread)?.iter().find(|pin| msg_id(&pin.id) == message)?;
+        Some((pin.text.clone(), pin.thumbnail.clone()))
+    }
+
+    fn set_message_pin(&self, thread: &Thread, message: u64, pin: bool) -> Result<(), String> {
+        let fbid = self.thread(thread.id)?.fbid;
+        let id = {
+            let reg = self.reg.lock().unwrap();
+            reg.msgs.get(&message).or_else(|| reg.message_pins.get(&thread.id)?.iter().find(|pin| msg_id(&pin.id) == message).map(|pin| &pin.id)).cloned()
+        }.ok_or("Instagram message ID unavailable")?;
+        let ids = self.client.set_message_pin(&fbid, &id, pin)?;
+        {
+            let mut reg = self.reg.lock().unwrap();
+            *reg.pin_revision.entry(thread.id).or_default() += 1;
+            let previous = reg.message_pins.entry(thread.id).or_default();
+            *previous = ids.into_iter().map(|id| previous.iter().find(|p| p.id == id).cloned()
+                .unwrap_or(api::PinnedMessage { id, text: None, thumbnail: None })).collect();
+        }
+        net::watch::poke_all();
+        Ok(())
     }
 
     fn pin_thread(&self, thread: &Thread, on: bool) -> Result<(), String> {
@@ -1195,7 +1305,6 @@ impl DataSource for InstagramDataSource {
     }
 
     fn stories(&self) -> Vec<Story> {
-        // Runs alongside feed(): make sure "you" is named before the tray registers your own reel.
         self.me();
         let tray = match self.client.story_tray() {
             Ok(t) => t,
@@ -1204,50 +1313,29 @@ impl DataSource for InstagramDataSource {
                 return Vec::new();
             }
         };
-        // One request per person, in parallel (the bridge runs them concurrently in the page).
-        let frames: HashMap<String, Vec<api::Post>> = std::thread::scope(|sc| {
-            let jobs: Vec<_> = tray.iter().map(|r| (r.id.clone(), sc.spawn(|| self.client.story_reel(&r.id)))).collect();
-            jobs.into_iter()
-                .filter_map(|(id, j)| match j.join() {
-                    Ok(Ok(f)) => Some((id, f)),
-                    Ok(Err(e)) => {
-                        eprintln!("[live] story frames: {e}");
-                        None
-                    }
-                    Err(_) => None,
-                })
-                .collect()
-        });
+        // Tray entries only need avatar and ring metadata. Load the frames when opened.
         let mut reg = self.reg.lock().unwrap();
-        tray.iter()
-            .map(|r| {
-                // A user's reel id is their numeric id.
-                let user = reg.user_pk(&r.username, "", &r.avatar_url, &r.id);
-                // Without frames, show the avatar so the viewer still opens.
-                let (segments, videos, liked) = match frames.get(&r.id).filter(|f| !f.is_empty()) {
-                    Some(f) => {
-                        let shown: Vec<&api::Post> = f.iter().filter(|p| p.image.is_some()).collect();
-                        // Keyed by the shown index: the viewer's segment numbers skip frames without an image.
-                        for (i, p) in shown.iter().enumerate() {
-                            reg.frames.insert((user, i), (r.id.clone(), (*p).clone()));
-                        }
-                        (
-                            shown.iter().filter_map(|p| p.image.as_ref()).map(image_seed).collect(),
-                            shown.iter().map(|p| p.video_url.clone()).collect(),
-                            shown.iter().map(|p| p.has_liked).collect(),
-                        )
-                    }
-                    None => (vec![reg.users[user as usize].avatar_seed], Vec::new(), Vec::new()),
-                };
-                Story { user, seen: r.seen, segments, videos, liked, close: r.close }
-            })
-            .collect()
+        tray.into_iter().map(|r| Story {
+            user: reg.user_pk(&r.username, "", &r.avatar_url, &r.id),
+            seen: r.seen,
+            segments: Vec::new(),
+            videos: Vec::new(),
+            audio: Vec::new(),
+            liked: Vec::new(),
+            close: r.close,
+        }).collect()
     }
 }
 
 fn hash(s: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     s.hash(&mut h);
+    h.finish()
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
     h.finish()
 }
 
@@ -1298,7 +1386,6 @@ fn load_cache(what: &str) -> Option<serde_json::Value> {
 
 /// Forget an account's cached feed and inbox (logging out).
 pub fn drop_cache(account: &str) {
-    // "feed": older versions cached it too.
     for what in ["feed", "inbox"] {
         if let Some(p) = cache_path(account, what) {
             let _ = std::fs::remove_file(p);

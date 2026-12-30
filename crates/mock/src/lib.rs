@@ -138,6 +138,8 @@ pub struct Story {
     pub segments: Vec<u64>,
     /// Per segment: its video file, for video frames (live data). Shorter than `segments` = none.
     pub videos: Vec<Option<String>>,
+    /// Per segment: music sticker `(title, artist)` attribution (live data). Shorter than `segments` = none.
+    pub audio: Vec<Option<(String, Option<String>)>>,
     /// Per segment: you already liked it (live data). Shorter than `segments` = not liked.
     pub liked: Vec<bool>,
     /// The newest unseen frame is for close friends only (Instagram's green ring).

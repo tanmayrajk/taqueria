@@ -12,13 +12,15 @@ use crate::classic::shell::AppView;
 enum Section {
     Appearance,
     General,
+    Messages,
     Voice,
     Developer,
 }
 
-const SECTIONS: [(Section, &str, &str, &str); 4] = [
+const SECTIONS: [(Section, &str, &str, &str); 5] = [
     (Section::Appearance, "palette", "Appearance", "How taqueria looks on this computer."),
     (Section::General, "settings-2", "General", "What taqueria does when you're not looking."),
+    (Section::Messages, "message-circle", "Messages", "Customize your chat reactions."),
     (Section::Voice, "mic", "Voice & calls", "Your mic during calls, and shortcuts that work in games."),
     (Section::Developer, "code", "Developer", "Previews and switches for checking how things behave."),
 ];
@@ -118,7 +120,7 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
                 group("Motion"),
                 card(vec![row(
                     "Reduce motion",
-                    "Moves land at once and fades stay short. On whenever Windows' animation effects are off.",
+                    if cfg!(target_os = "linux") { "Moves land at once and fades stay short. Follows the desktop portal when available." } else { "Moves land at once and fades stay short. On whenever Windows' animation effects are off." },
                     switch("set-reduce", reduced, |on, _, cx| {
                         motion::set_reduced_motion(on);
                         cx.set_reduce_motion(on);
@@ -134,14 +136,14 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
                 card(vec![
                     row(
                         "Keep running in the tray when closed",
-                        "Closing hides taqueria; messages and calls keep coming.",
+                        if cfg!(target_os = "linux") { "Closing minimizes when the desktop tray is available." } else { "Closing hides taqueria; messages and calls keep coming." },
                         switch("set-tray", crate::classic::settings::tray(), |on, _, cx| {
                             crate::classic::settings::set("tray", on);
                             cx.refresh_windows();
                         }, window, cx),
                     ),
                     row(
-                        "Start with Windows",
+                        if cfg!(target_os = "linux") { "Start at desktop login" } else { "Start with Windows" },
                         "Starts hidden in the tray.",
                         switch("set-autostart", crate::classic::settings::start_with_windows(), |on, _, cx| {
                             match net::tray::set_start_with_windows(on) {
@@ -152,8 +154,8 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
                         }, window, cx),
                     ),
                     row(
-                        "Game mode",
-                        "While a fullscreen game runs: no pop-ups or sounds, lighter background checks. Calls still ring.",
+                        if cfg!(target_os = "linux") { "Quiet mode" } else { "Game mode" },
+                        if cfg!(target_os = "linux") { "Pause message pop-ups until you turn this off." } else { "While a fullscreen game runs: no pop-ups or sounds, lighter background checks. Calls still ring." },
                         switch("set-game", crate::classic::settings::game_mode(), |on, _, cx| {
                             crate::classic::settings::set("game_mode", on);
                             net::taskbar::GAME_MODE.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -206,11 +208,21 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
                 )]),
             ]
         }
+        Section::Messages => {
+            let (caption, buttons, drawer) = crate::classic::emoji_picker::quick_reaction_settings(window, cx);
+            let mut content = vec![card(vec![row("Quick reactions", caption, buttons)])];
+            if let Some(drawer) = drawer {
+                content.push(div().w_full().flex().justify_end().pt(px(8.)).child(drawer).into_any_element());
+            }
+            content
+        }
         Section::Voice => {
             let key = crate::classic::settings::ptt_key();
             let capturing = app.ptt_capture;
             let me = cx.entity().downgrade();
-            let label: SharedString = if capturing {
+            let label: SharedString = if cfg!(target_os = "linux") {
+                if capturing { "Checking desktop…".into() } else if key == 0 { "Use desktop shortcut".into() } else { "Desktop shortcut".into() }
+            } else if capturing {
                 "Press a key…".into()
             } else if key == 0 {
                 "Set key".into()
@@ -220,7 +232,7 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
             vec![
                 card(vec![row(
                     "Push to talk",
-                    if key == 0 { "Off: your mic follows the mute button." } else { "Hold the key to talk; you're muted otherwise. Esc cancels picking." },
+                    if key == 0 { "Off: your mic follows the mute button." } else if cfg!(target_os = "linux") { "The desktop may ask you to choose a shortcut on the next call." } else { "Hold the key to talk; you're muted otherwise. Esc cancels picking." },
                     div()
                         .flex()
                         .gap(px(8.))
@@ -253,7 +265,7 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
                         })),
                 )]),
                 group("In games"),
-                card(vec![row("Mute", "During a call, even while a game has focus.", ui::ink::key_hint("Ctrl Shift M"))]),
+                card(vec![row("Mute", if cfg!(target_os = "linux") { "During a call, on desktops that support the Global Shortcuts portal." } else { "During a call, even while a game has focus." }, ui::ink::key_hint("Ctrl Shift M"))]),
             ]
         }
         Section::Developer => {

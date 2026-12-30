@@ -426,8 +426,9 @@ fn hotkey(h: net::hotkey::Hotkey, cx: &mut App) {
 /// you start muted until you hold the key.
 fn start_tick(cx: &mut App) {
     net::hotkey::set_active(true);
-    let c = cx.global::<Call>();
-    if net::hotkey::PTT_KEY.load(std::sync::atomic::Ordering::Relaxed) != 0 && !c.muted {
+    // The Linux portal mutes only once a push-to-talk shortcut has actually been granted.
+    #[cfg(windows)]
+    if net::hotkey::PTT_KEY.load(std::sync::atomic::Ordering::Relaxed) != 0 && !cx.global::<Call>().muted {
         toggle_mute(cx);
     }
     let task = cx.spawn(async move |cx| {

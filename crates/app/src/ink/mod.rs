@@ -217,7 +217,7 @@ impl Shell {
         });
         #[cfg(feature = "demo")]
         // `LUMEN_SHOTS`: README screenshots, so the demo-only kitchen sink stays out of them.
-        let sink = (crate::demo::on() && std::env::var_os("LUMEN_SHOTS").is_none()).then(|| cx.new(|cx| kitchen::Kitchen::new(window, cx)));
+        let sink = (crate::demo::on() && cfg!(windows) && std::env::var_os("LUMEN_SHOTS").is_none()).then(|| cx.new(|cx| kitchen::Kitchen::new(window, cx)));
         let mut this = Self {
             focus,
             toasts,
@@ -738,7 +738,7 @@ impl Shell {
                 let on = !crate::settings::game_mode();
                 crate::settings::set("game_mode", on);
                 net::taskbar::GAME_MODE.store(on, std::sync::atomic::Ordering::Relaxed);
-                self.toast(if on { "Game mode on" } else { "Game mode off" }, if on { "Quiet while a fullscreen game runs" } else { "Pop-ups show during games too" }, Tone::Info, cx);
+                self.toast(if cfg!(target_os = "linux") { if on { "Quiet mode on" } else { "Quiet mode off" } } else if on { "Game mode on" } else { "Game mode off" }, if cfg!(target_os = "linux") { if on { "Message pop-ups are paused." } else { "Message pop-ups are enabled." } } else if on { "Quiet while a fullscreen game runs" } else { "Pop-ups show during games too" }, Tone::Info, cx);
             }
             Run::CalmFeed => {
                 let on = !crate::settings::calm_feed();
@@ -844,9 +844,17 @@ impl Shell {
                     }
                 }))))
             })
-            .child(caption("min", "\u{E921}", "Minimize", WindowControlArea::Min, false))
-            .child(caption("max", if maximized { "\u{E923}" } else { "\u{E922}" }, if maximized { "Restore" } else { "Maximize" }, WindowControlArea::Max, false))
-            .child(caption("close", "\u{E8BB}", "Close", WindowControlArea::Close, true))
+            .map(|bar| {
+                #[cfg(target_os = "linux")]
+                let bar = bar.child(crate::linux_caption_controls(window));
+                bar
+            })
+            .when(cfg!(windows), |bar| {
+                bar
+                    .child(caption("min", "\u{E921}", "Minimize", WindowControlArea::Min, false))
+                    .child(caption("max", if maximized { "\u{E923}" } else { "\u{E922}" }, if maximized { "Restore" } else { "Maximize" }, WindowControlArea::Max, false))
+                    .child(caption("close", "\u{E8BB}", "Close", WindowControlArea::Close, true))
+            })
     }
 
     fn body(&self, _cx: &mut Context<Self>) -> gpui_kit::AnyElement {
@@ -1110,7 +1118,7 @@ pub(crate) fn appearance_rows(window: &mut Window, cx: &mut App) -> Vec<AnyEleme
         row("Mode", "Light or dark.", ui::ink::segmented("set-mode", &["Dark", "Light"], (spec.mode == Mode::Light) as usize, |ix, _, cx| set_theme(|s| s.mode = if ix == 0 { Mode::Dark } else { Mode::Light }, cx), window, cx)),
         row("Theme", "Every colour is generated from these.", ui::ink::segmented("set-base", &Base::ALL.map(|b| b.label()), Base::ALL.iter().position(|b| *b == spec.base).unwrap_or(0), |ix, _, cx| set_theme(|s| s.base = Base::ALL[ix], cx), window, cx)),
         row("Contrast", "How far text and edges stand apart.", ui::ink::segmented("set-contrast", &["Soft", "Normal", "High"], if spec.contrast < 0.3 { 0 } else if spec.contrast < 0.8 { 1 } else { 2 }, |ix, _, cx| set_theme(|s| s.contrast = [0.15, 0.5, 1.0][ix], cx), window, cx)),
-        row("Accent", if spec.accent == Accent::Windows { "Follows your Windows accent, live." } else { "Marks what matters: unread, selection, likes." }, accents),
+        row("Accent", if spec.accent == Accent::Windows { if cfg!(target_os = "linux") { "Follows your desktop accent, live." } else { "Follows your Windows accent, live." } } else { "Marks what matters: unread, selection, likes." }, accents),
         row(
             "Window effect",
             spec.effect.hint(),
@@ -1147,7 +1155,11 @@ pub(crate) fn open_menu(cx: &mut App, pos: gpui_kit::Point<gpui_kit::Pixels>, it
                     f(cx);
                 }
             });
-            let e = if it.checked { e.icon("check") } else { e };
+            let e = match (it.checked, it.icon) {
+                (true, _) => e.icon("check"),
+                (false, Some(name)) => e.icon(name),
+                (false, None) => e,
+            };
             if it.danger { e.danger() } else { e }
         })
         .collect();

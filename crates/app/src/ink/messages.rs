@@ -73,7 +73,7 @@ impl MessagesView {
             .gap(px(4.))
             .when(self.split_drag.is_some(), |d| d.cursor_col_resize())
             .when(crate::classic::call::resizing(cx), |d| d.cursor_row_resize())
-            .on_mouse_move(cx.listener(move |this, e: &gpui_kit::MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(move |this, e: &gpui_kit::MouseMoveEvent, window, cx| {
                 if crate::classic::call::resizing(cx) {
                     crate::classic::call::resize_to(e.position.y.as_f32() / zoom, e.pressed_button == Some(MouseButton::Left), cx);
                 }
@@ -85,16 +85,19 @@ impl MessagesView {
                         this.inbox_w = (w0 + e.position.x.as_f32() / zoom - x0).clamp(LIST_MIN, list_max);
                     }
                     cx.notify();
+                } else {
+                    this.move_reply_drag(e, window, cx);
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
                     crate::classic::call::resize_to(0., false, cx);
                     if this.split_drag.take().is_some() {
                         crate::classic::settings::save_inbox_w(this.inbox_w);
                         cx.notify();
                     }
+                    this.finish_reply_drag(window, cx);
                 }),
             )
             .child(column)
@@ -367,9 +370,9 @@ impl MessagesView {
                     move |cx: &mut gpui_kit::App| drop(me.update(cx, |this, cx| f(this, id, cx)))
                 };
                 let items = vec![
-                    crate::classic::ctxmenu::item(if pinned { "Unpin" } else { "Pin" }, act(Self::toggle_pin)),
-                    crate::classic::ctxmenu::item(if muted { "Unmute" } else { "Mute" }, act(Self::toggle_mute)),
-                    crate::classic::ctxmenu::item("Delete chat", act(Self::delete_chat)).danger(),
+                    crate::classic::ctxmenu::item(if pinned { "Unpin" } else { "Pin" }, act(Self::toggle_pin)).icon("pin"),
+                    crate::classic::ctxmenu::item(if muted { "Unmute" } else { "Mute" }, act(Self::toggle_mute)).icon(if muted { "bell" } else { "bell-off" }),
+                    crate::classic::ctxmenu::item("Delete", act(Self::delete_chat)).icon("trash-2").danger(),
                 ];
                 crate::classic::shell::context_menu(cx, e.position, items);
             }))
@@ -582,10 +585,10 @@ impl MessagesView {
         let header = self.ink_header(window, cx);
         let body = self.ink_body(window, cx);
         let composer = self.ink_composer(window, cx);
-        let (call, search) = {
+        let (call, search, pins) = {
             let p = self.pane.as_ref().expect("pane");
             let w = ui::zoom::viewport(window).width - crate::ink::RAIL_W - self.inbox_w;
-            (crate::classic::call::panel(p.thread.id, w, false, window, cx), self.search_bar(window, cx))
+            (crate::classic::call::panel(p.thread.id, w, false, window, cx), self.search_bar(window, cx), self.pinned_messages(p, window, cx))
         };
         div()
             .size_full()
@@ -594,6 +597,7 @@ impl MessagesView {
             .child(header)
             .children(call)
             .children(search)
+            .children(pins)
             .child(div().flex_1().min_h_0().relative().top(px(if motion::reduced_motion() { 0. } else { (1. - appear) * 6. })).opacity(appear).child(body))
             .child(composer)
             .into_any_element()
@@ -652,26 +656,26 @@ impl MessagesView {
                 };
                 div().flex_1().min_w_0().flex().child(link)
             })
+            .child(IconButton::new("chat-search", "search").size(32.).selected(self.search.is_some()).tooltip("Search in chat").on_click(cx.listener(|this, _, window, cx| {
+                this.open_search(window, cx);
+            })))
             .when(!is_draft(thread.id) && ongoing, |d| d.child(Button::new("call-join", "Join call").icon("phone").size(28.).primary().on_click(move |_, _, cx| crate::classic::call::join(cx, &t1))))
             .when(!is_draft(thread.id) && !ongoing, |d| d.child(IconButton::new("call-start", "phone").size(32.).tooltip("Start voice call").on_click(move |_, _, cx| crate::classic::call::start(cx, &t2))))
             .child(IconButton::new("info", "info").size(32.).selected(details_open).tooltip("Details").on_click(cx.listener(|this, _, window, cx| {
                 this.details = Some(!this.details_shown(window));
                 cx.notify();
             })))
-            .child(IconButton::new("chat-more", "ellipsis").size(32.).tooltip("More").on_click(cx.listener(move |this, e: &gpui_kit::ClickEvent, window, cx| {
-                let (pinned, muted) = (this.pane.as_ref().is_some_and(|p| p.thread.pinned), this.mute.get(&t3).copied().unwrap_or(false));
+            .child(IconButton::new("chat-more", "ellipsis").size(32.).tooltip("More").on_click(cx.listener(move |this, e: &gpui_kit::ClickEvent, _, cx| {
+                let (pinned, muted) = this.pane.as_ref().map_or((false, false), |p| (p.thread.pinned, this.mute.get(&t3).copied().unwrap_or(p.thread.muted)));
                 let me = cx.weak_entity();
                 let act = |f: fn(&mut Self, u64, &mut Context<Self>)| {
                     let me = me.clone();
                     move |cx: &mut gpui_kit::App| drop(me.update(cx, |this, cx| f(this, t3, cx)))
                 };
-                let me2 = me.clone();
-                let win = window.window_handle();
                 let items = vec![
-                    crate::classic::ctxmenu::item("Search in chat", move |cx| drop(win.update(cx, |_, w, cx| drop(me2.update(cx, |this, cx| this.open_search(w, cx)))))),
-                    crate::classic::ctxmenu::item(if pinned { "Unpin" } else { "Pin" }, act(Self::toggle_pin)),
-                    crate::classic::ctxmenu::item(if muted { "Unmute" } else { "Mute" }, act(Self::toggle_mute)),
-                    crate::classic::ctxmenu::item("Delete chat", act(Self::delete_chat)).danger(),
+                    crate::classic::ctxmenu::item(if pinned { "Unpin" } else { "Pin" }, act(Self::toggle_pin)).icon("pin"),
+                    crate::classic::ctxmenu::item(if muted { "Unmute" } else { "Mute" }, act(Self::toggle_mute)).icon(if muted { "bell" } else { "bell-off" }),
+                    crate::classic::ctxmenu::item("Delete", act(Self::delete_chat)).icon("trash-2").danger(),
                 ];
                 crate::classic::shell::context_menu(cx, e.position(), items);
             })))
@@ -697,7 +701,7 @@ impl MessagesView {
                 .into_any_element();
         }
         let state = p.list.clone();
-        let (unread, jump) = (p.unread, p.pill.value().max(p.down.value()));
+        let (unread, jump) = (p.unread, p.pill.value().max(p.jump_down_visibility()));
         // Date pill: the time label above the first row on screen, while scrolling and 1 s after.
         let top = state.logical_scroll_top();
         let label = p.rows[..=top.item_ix.min(p.rows.len().saturating_sub(1))].iter().rev().find_map(|r| match r {
@@ -892,6 +896,7 @@ impl MessagesView {
             .children(picker)
             .children(gif_panel)
             .children(recording_bar)
+            .children(self.sending_strip(window, cx))
             .children(tray)
             .children(strip_el)
             .children(self.mention_popup(window, cx))

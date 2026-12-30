@@ -31,6 +31,8 @@ pub trait DataSource: Send + Sync + 'static {
     }
     fn feed(&self) -> Vec<Post>;
     /// The first inbox page as saved at the last launch.
+    fn cached_feed(&self) -> Vec<Post> { Vec::new() }
+
     fn cached_threads(&self) -> Vec<Thread> {
         Vec::new()
     }
@@ -252,6 +254,25 @@ pub trait DataSource: Send + Sync + 'static {
     fn save_profile(&self, _form: &ProfileForm) -> Result<(), String> {
         Ok(())
     }
+    fn message_pins(&self, thread: u64) -> Option<Vec<u64>> {
+        crate::demo::on().then(|| crate::settings::message_pins(thread))
+    }
+
+    fn messages_around_pin(&self, _thread: &Thread, _message: u64) -> Option<net::api::MessageContext<Message>> { None }
+
+    fn pin_history_page(&self, _thread: &Thread, _message: u64, _direction: net::api::AnchorDirection, _cursor: &str) -> Result<(Vec<Message>, Option<String>), String> {
+        Err("Pinned history is unavailable".into())
+    }
+
+    fn message_pin_preview(&self, _thread: u64, _message: u64) -> Option<(Option<String>, Option<String>)> {
+        None
+    }
+
+    fn set_message_pin(&self, thread: &Thread, message: u64, pin: bool) -> Result<(), String> {
+        if !crate::demo::on() { return Err("Instagram message pins unavailable".into()); }
+        crate::settings::set_message_pin(thread.id, message, pin).then_some(()).ok_or_else(|| "Chat pin limit reached".into())
+    }
+
     fn pin_thread(&self, _thread: &Thread, _on: bool) -> Result<(), String> {
         Ok(())
     }
@@ -326,6 +347,7 @@ pub struct ArchivedStory {
     pub image: u64,
     pub at: i64,
     pub video: Option<String>,
+    pub audio: Option<(String, Option<String>)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Default)]

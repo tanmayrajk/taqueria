@@ -50,6 +50,31 @@ struct Wake {
     waker: Option<Waker>,
 }
 
+/// Volume (0 – 1) and mute pair, kept across videos and runs.
+#[derive(Clone, Copy)]
+struct Sound {
+    volume: f32,
+    muted: bool,
+}
+
+impl Sound {
+    fn new((volume, muted): (f32, bool)) -> Self {
+        Self { volume: volume.clamp(0., 1.), muted }
+    }
+}
+
+fn is_story_key(key: &str) -> bool {
+    key.starts_with("story-")
+}
+
+fn save_sound(key: &str, sound: Sound) {
+    if is_story_key(key) {
+        crate::settings::save_story_sound(sound.volume, sound.muted);
+    } else {
+        crate::settings::save_sound(sound.volume, sound.muted);
+    }
+}
+
 pub struct Media {
     now: Option<NowPlaying>,
     /// The next reel, paused on its first frame, and what loads it (see [`preload`]).
@@ -60,42 +85,74 @@ pub struct Media {
     /// The reel just left and its last frame, shown while it slides away.
     last: Option<(String, Arc<RenderImage>)>,
     wake: Arc<Mutex<Wake>>,
-    /// Volume for everything that plays (0 – 1), kept across videos and runs.
-    volume: f32,
-    /// Mute, shared the same way: muting one video mutes the next.
-    muted: bool,
+    /// Volume and mute for the feed, reels and chats.
+    sound: Sound,
+    /// Volume and mute for stories, kept separate from reels, feed and chats.
+    story_sound: Sound,
     /// Frames to free on the next render: `App::drop_image` skips the window that is mid-render,
     /// so a frame dropped without that window would stay in its GPU atlas for good.
     to_drop: Vec<Arc<RenderImage>>,
 }
 
+impl Media {
+    fn sound_for(&self, key: &str) -> Sound {
+        if is_story_key(key) { self.story_sound } else { self.sound }
+    }
+
+    fn sound_for_mut(&mut self, key: &str) -> &mut Sound {
+        if is_story_key(key) { &mut self.story_sound } else { &mut self.sound }
+    }
+}
+
 impl Default for Media {
     fn default() -> Self {
-        let (volume, muted) = crate::settings::sound();
-        Self { now: None, next: None, loading: None, wanted: None, last: None, wake: Arc::default(), volume, muted, to_drop: Vec::new() }
+        Self {
+            now: None,
+            next: None,
+            loading: None,
+            wanted: None,
+            last: None,
+            wake: Arc::default(),
+            sound: Sound::new(crate::settings::sound()),
+            story_sound: Sound::new(crate::settings::story_sound()),
+            to_drop: Vec::new(),
+        }
     }
 }
 
 pub fn volume(cx: &App) -> f32 {
-    cx.try_global::<Media>().map_or(1.0, |m| m.volume)
+    volume_for(cx, "")
 }
 
-/// Set the volume (and unmute) for what plays now and later.
+pub fn volume_for(cx: &App, key: &str) -> f32 {
+    cx.try_global::<Media>().map_or(1.0, |m| m.sound_for(key).volume)
+}
+
+/// Set the volume (and unmute) for the feed, reels and chats.
 pub fn set_volume(cx: &mut App, v: f32) {
+    set_volume_for(cx, "", v);
+}
+
+/// Set the volume (and unmute) for `key`'s sound group (stories vs. feed, reels and chats).
+pub fn set_volume_for(cx: &mut App, key: &str, v: f32) {
     let m = cx.default_global::<Media>();
-    m.volume = v.clamp(0., 1.);
-    m.muted = false;
-    if let Some(n) = &m.now {
-        n.player.set_volume(m.volume);
+    let story = is_story_key(key);
+    let sound = m.sound_for_mut(key);
+    sound.volume = v.clamp(0., 1.);
+    sound.muted = false;
+    let updated = *sound;
+    if let Some(n) = m.now.as_ref().filter(|n| is_story_key(&n.key) == story) {
+        n.player.set_volume(updated.volume);
         n.player.set_muted(false);
     }
-    crate::settings::save_sound(m.volume, false);
+    save_sound(key, updated);
 }
 
-/// Give a new player the shared volume and mute.
-fn apply_sound(cx: &App, player: &Player) {
-    player.set_volume(volume(cx));
-    player.set_muted(cx.try_global::<Media>().is_some_and(|m| m.muted));
+/// Give a new player the saved volume and mute for its group.
+fn apply_sound(cx: &App, key: &str, player: &Player) {
+    let sound = cx.try_global::<Media>().map_or(Sound { volume: 1.0, muted: false }, |m| m.sound_for(key));
+    player.set_volume(sound.volume);
+    player.set_muted(sound.muted);
 }
 impl Global for Media {}
 
@@ -252,7 +309,7 @@ fn start_wanted(cx: &mut App) {
     let media = cx.default_global::<Media>();
     let Some(now) = media.next.take_if(|n| media.wanted.as_ref() == Some(&n.key) && n.player.frame_seq() > 0) else { return };
     (media.wanted, media.loading) = (None, None);
-    apply_sound(cx, &now.player);
+    apply_sound(cx, &now.key, &now.player);
     now.player.play();
     cx.default_global::<Media>().now = Some(now);
 }
@@ -304,21 +361,22 @@ pub fn seek(cx: &mut App, key: &str, ms: u64) {
     }
 }
 
-/// Toggle mute for `key` and everything after it; returns the new state.
+/// Toggle mute for `key` and other videos in its group (stories vs. feed, reels and chats); returns the new state.
 pub fn toggle_mute(cx: &mut App, key: &str) -> bool {
     let m = cx.default_global::<Media>();
-    m.muted = !m.muted;
+    let sound = m.sound_for_mut(key);
+    sound.muted = !sound.muted;
+    let updated = *sound;
     if let Some(n) = m.now.as_ref().filter(|n| n.key == key) {
-        n.player.set_muted(m.muted);
+        n.player.set_muted(updated.muted);
     }
-    let (v, muted) = (m.volume, m.muted);
-    crate::settings::save_sound(v, muted);
-    muted
+    save_sound(key, updated);
+    updated.muted
 }
 
-/// Sound is off (shared by every video, so it shows right before one starts too).
-pub fn is_muted(cx: &App, _key: &str) -> bool {
-    cx.try_global::<Media>().is_some_and(|m| m.muted)
+/// Sound is off for `key`'s group (stories vs. feed, reels and chats).
+pub fn is_muted(cx: &App, key: &str) -> bool {
+    cx.try_global::<Media>().is_some_and(|m| m.sound_for(key).muted)
 }
 
 /// Played to the end.
@@ -336,7 +394,7 @@ pub fn toggle_video(cx: &mut App, key: &str, url: &str, w: f32, h: f32, looping:
     let on_frame = on_frame(cx);
     match Player::video(url, w, h, looping, on_frame) {
         Ok(player) => {
-            apply_sound(cx, &player);
+            apply_sound(cx, key, &player);
             player.play();
             cx.default_global::<Media>().now = Some(NowPlaying::new(key, player));
         }

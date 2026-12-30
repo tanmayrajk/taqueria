@@ -202,9 +202,71 @@
   // Your self view shows one track at a time: the newest (camera, a switched camera, or the
   // shared screen). Older ones stop sending, else their frames alternate and the preview flickers.
   let selfTrack = null;
+  // WebKit does not expose MediaStreamTrackProcessor. The visible Linux call window can sample
+  // a muted video element fed by the same track instead. Never sample the desktop or DOM.
+  const videoPump = (track, me, id) => {
+    if (!me && peers.size > 12) return;
+    const video = document.createElement("video");
+    video.muted = true;
+    video.autoplay = true;
+    video.playsInline = true;
+    video.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;pointer-events:none";
+    video.setAttribute("aria-hidden", "true");
+    video.srcObject = new MediaStream([track]);
+    (document.body || document.documentElement).appendChild(video);
+    video.play().catch(() => {});
+    const canvas = document.createElement("canvas");
+    const ctx2d = canvas.getContext("2d");
+    const probe = document.createElement("canvas");
+    [probe.width, probe.height] = [16, 9];
+    const light = probe.getContext("2d", { willReadFrequently: true });
+    const p = me ? null : peer(id);
+    let black = 0;
+    const set = (on) => {
+      if (p && p.video !== on) {
+        p.video = on;
+        post({ video: on, peer: id });
+      }
+    };
+    const timer = setInterval(() => {
+      if (track.readyState === "ended" || (me && selfTrack !== track)) {
+        clearInterval(timer);
+        video.srcObject = null;
+        video.remove();
+        set(false);
+        return;
+      }
+      if (!ctx2d || !light || video.readyState < 2 || !video.videoWidth || !track.enabled || track.muted) {
+        set(false);
+        return;
+      }
+      try {
+        if (!me) {
+          light.drawImage(video, 0, 0, 16, 9);
+          const data = light.getImageData(0, 0, 16, 9).data;
+          if (!data.some((v, i) => (i & 3) !== 3 && v > 14)) {
+            if (++black >= 10) set(false);
+            return;
+          }
+        }
+        black = 0;
+        const size = me ? 256 : 320;
+        const ratio = Math.min(1, size / Math.max(video.videoWidth, video.videoHeight));
+        const w = Math.max(2, Math.round(video.videoWidth * ratio));
+        const h = Math.max(2, Math.round(video.videoHeight * ratio));
+        if (canvas.width !== w || canvas.height !== h) [canvas.width, canvas.height] = [w, h];
+        ctx2d.drawImage(video, 0, 0, w, h);
+        const url = canvas.toDataURL("image/jpeg", 0.70);
+        set(true);
+        post({ frame: url.slice(url.indexOf(",") + 1), me, peer: id || "" });
+      } catch (_) {
+        set(false);
+      }
+    }, 100);
+  };
   const pump = async (track, me, id) => {
-    if (!window.MediaStreamTrackProcessor) return;
     if (me) selfTrack = track;
+    if (!window.MediaStreamTrackProcessor) return videoPump(track, me, id);
     const side = me ? "me" : "them";
     const p = me ? null : peer(id);
     const set = (on) => {

@@ -9,23 +9,49 @@
 /// The name people see: window title, tray, notifications. Internal names stay Lumen.
 pub const APP_NAME: &str = "taqueria";
 
+#[cfg(windows)]
 pub mod accent;
+#[cfg(windows)]
 pub mod memory;
 pub mod api;
+#[cfg(any(windows, all(target_os = "linux", feature = "webkit-probe")))]
+mod call_event;
+#[cfg(windows)]
 pub mod capture;
+#[cfg(windows)]
 pub mod cdn;
 pub mod docids;
+#[cfg(windows)]
 pub mod emoji;
 pub mod health;
+#[cfg(windows)]
 pub mod hotkey;
+#[cfg(windows)]
 pub mod media;
+#[cfg(windows)]
 mod host;
 pub mod session;
+#[cfg(windows)]
 pub mod taskbar;
+#[cfg(windows)]
 pub mod toast;
+#[cfg(windows)]
 pub mod tray;
 pub mod update;
 pub mod watch;
+
+#[cfg(all(test, target_os = "linux", feature = "webkit-probe"))]
+mod linux_write_tests;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{accent, capture, cdn, emoji, hotkey, media, memory, taskbar, toast, tray};
+#[cfg(all(target_os = "linux", not(feature = "webkit-probe")))]
+use linux::host;
+#[cfg(all(target_os = "linux", feature = "webkit-probe"))]
+#[path = "webkit_host.rs"]
+mod host;
 
 use std::{
     path::PathBuf,
@@ -44,6 +70,7 @@ pub enum Method {
     Post,
 }
 
+#[cfg(any(windows, test, all(target_os = "linux", feature = "webkit-probe")))]
 impl Method {
     fn as_str(self) -> &'static str {
         match self {
@@ -120,6 +147,7 @@ pub enum CallEvent {
 pub static CALL_DEVICES: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 /// Standard base64 (call frames come from the page as base64 JPEG). `None` on bad input.
+#[cfg(any(windows, test, all(target_os = "linux", feature = "webkit-probe")))]
 pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
     let val = |c: u8| match c {
         b'A'..=b'Z' => Some(c - b'A'),
@@ -147,9 +175,15 @@ fn base64_round_trip() {
     assert_eq!(base64_decode("a$=="), None);
 }
 
+// The browser hosts each handle the commands supported by their platform.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub(crate) enum Command {
     Request { method: Method, path: String, body: Option<String>, headers: Vec<(String, String)>, reply: Sender<Result<Response, String>> },
     ShowLogin,
+    #[cfg(target_os = "linux")]
+    EnableRealtime,
+    #[cfg(target_os = "linux")]
+    EnableCalls,
     /// Probe only: show the window on `url` (the bridge page is gone until restart).
     DebugOpen(String),
     /// Open Instagram's call page (hidden, lean) on `url`; `start`: press its Start/Join button.
@@ -186,10 +220,20 @@ impl Net {
         Net { tx, thread_id }
     }
 
-    /// Default profile folder: `%LOCALAPPDATA%\Lumen\WebView2`.
+    /// Default Windows profile folder: `%LOCALAPPDATA%\Lumen\WebView2`.
+    #[cfg(windows)]
     pub fn default_profile_dir() -> PathBuf {
         let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
         base.join("Lumen").join("WebView2")
+    }
+
+    /// Dedicated Linux profile; never reads cookies from the system browser.
+    #[cfg(target_os = "linux")]
+    pub fn default_profile_dir() -> PathBuf {
+        let base = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+            .expect("set XDG_DATA_HOME or HOME to store the WebKitGTK profile");
+        base.join("taqueria").join("webkit-probe")
     }
 
     /// Same-origin request to `path` (must start with `/`). Blocks only the caller of `recv()`.
@@ -213,6 +257,17 @@ impl Net {
     /// Show Instagram's own login page in a small window; it hides itself once a session exists.
     pub fn show_login(&self) {
         self.send(Command::ShowLogin);
+    }
+
+    /// Enable Instagram's background inbox on the full Linux shell, not on read-only launches.
+    #[cfg(target_os = "linux")]
+    pub fn enable_realtime(&self) {
+        self.send(Command::EnableRealtime);
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn enable_calls(&self) {
+        self.send(Command::EnableCalls);
     }
 
     /// Call the chat whose fbid (`InboxThread::id`) is `thread_fbid`. Rings the other side.
@@ -268,6 +323,7 @@ impl Net {
 }
 
 /// Seconds to add to UTC for local wall-clock time (Windows time zone, DST included).
+#[cfg(windows)]
 pub fn local_utc_offset() -> i64 {
     use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
     let mut tz = TIME_ZONE_INFORMATION::default();
@@ -280,6 +336,11 @@ pub fn local_utc_offset() -> i64 {
     };
     // Windows bias is UTC − local, in minutes.
     -(bias as i64) * 60
+}
+
+#[cfg(target_os = "linux")]
+pub fn local_utc_offset() -> i64 {
+    i64::from(chrono::Local::now().offset().local_minus_utc())
 }
 
 /// Standard base64 (multipart uploads go to the page as text).
@@ -298,10 +359,11 @@ pub fn base64(bytes: &[u8]) -> String {
 
 /// `/api/...` yes; `//evil.com`, `https://…`, `\\host` or empty no.
 fn is_same_origin_path(path: &str) -> bool {
-    path.starts_with('/') && !path.starts_with("//") && !path.starts_with("/\\") && !path.contains(['\r', '\n'])
+    path.starts_with('/') && !path.starts_with("//") && !path.starts_with("/\\") && !path.contains(['\r', '\n', '\t'])
 }
 
 /// The JS call that performs request `id`; arguments are JSON-encoded so nothing can break out.
+#[cfg(any(windows, test, all(target_os = "linux", feature = "webkit-probe")))]
 pub(crate) fn fetch_script(id: u64, method: Method, path: &str, body: Option<&str>, headers: &[(String, String)]) -> String {
     let headers: serde_json::Map<String, serde_json::Value> = headers.iter().map(|(k, v)| (k.clone(), v.clone().into())).collect();
     format!(
@@ -330,7 +392,7 @@ mod tests {
     fn only_same_origin_paths_pass() {
         assert!(is_same_origin_path("/api/v1/direct_v2/inbox/"));
         assert!(is_same_origin_path("/graphql/query"));
-        for bad in ["", "api/v1", "//evil.com/x", "/\\evil.com", "https://evil.com/", "/a\r\nb"] {
+        for bad in ["", "api/v1", "//evil.com/x", "/\\evil.com", "https://evil.com/", "/a\r\nb", "/\t/evil.com"] {
             assert!(!is_same_origin_path(bad), "{bad:?}");
         }
     }

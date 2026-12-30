@@ -166,6 +166,8 @@ pub struct FeedView {
     appear: Animated<f32>,
     /// Next-page request in flight (one at a time).
     paging: Option<Task<()>>,
+    /// Don't page the cached preview until the server supplies a fresh cursor.
+    waiting_first_page: bool,
     /// `feed_more` came back empty: no footer row, no more requests.
     exhausted: bool,
     /// Likes list or "…" menu over the feed.
@@ -196,9 +198,31 @@ impl FeedView {
                 let data = data.clone();
                 async move { data.stories() }
             });
-            let suggested = cx.background_spawn(async move { data.suggested(5) });
+            let suggested = cx.background_spawn({
+                let data = data.clone();
+                async move { data.suggested(5) }
+            });
+            let cached = cx.background_spawn(async move { data.cached_feed() }).await;
+            if !cached.is_empty() {
+                let _ = this.update(cx, |v, cx| {
+                    crate::classic::data::refresh_users(cx);
+                    v.list.reset(cached.len() + 2);
+                    v.measured.set(0);
+                    v.posts = cached;
+                    v.loaded = true;
+                    v.appear.animate_to(1.0);
+                    cx.notify();
+                });
+            }
             let posts = posts.await;
             this.update(cx, |v, cx| {
+                v.waiting_first_page = false;
+                if posts.is_empty() && v.loaded {
+                    v.exhausted = true;
+                    v.list.splice(v.posts.len() + 1..v.posts.len() + 2, 0);
+                    cx.notify();
+                    return;
+                }
                 crate::classic::data::refresh_users(cx);
                 // Tray, posts, then the loading row for the next page.
                 v.list.reset(posts.len() + 2);
@@ -255,6 +279,7 @@ impl FeedView {
             suggested: Vec::new(),
             appear: Animated::fade(0.0, Spring::QUICK),
             paging: None,
+            waiting_first_page: true,
             exhausted: false,
             sheet: None,
             focus: cx.focus_handle(),
@@ -344,7 +369,7 @@ impl FeedView {
     /// bar until the new ones are ready, then swap in at the top.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.scroll_top(cx);
-        if self.refreshing.is_some() || !self.loaded {
+        if self.waiting_first_page || self.refreshing.is_some() || !self.loaded {
             return;
         }
         self.refresh_t0 = std::time::Instant::now();
@@ -386,7 +411,7 @@ impl FeedView {
 
     /// Fetch the next page on a worker and append it; an empty page ends paging.
     fn load_more(&mut self, cx: &mut Context<Self>) {
-        if !self.loaded || self.exhausted || self.paging.is_some() {
+        if self.waiting_first_page || !self.loaded || self.exhausted || self.paging.is_some() {
             return;
         }
         let data = cx.global::<Data>().0.clone();

@@ -7,6 +7,14 @@ version.workspace = true
 # Made-up people and chats for recording videos (`--demo`). Never in public releases: build with
 # `--features demo` locally only.
 demo = []
+# Linux feed, browser host, and opt-in shared desktop UI.
+linux-feed = ["net/linux-media", "dep:async-channel", "dep:tempfile", "dep:ksni", "dep:smol"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+async-channel = { version = "2", optional = true }
+tempfile = { version = "3", optional = true }
+ksni = { version = "0.4", optional = true, default-features = false, features = ["zruntime"] }
+smol = { version = "2", optional = true }
 
 [dependencies]
 gpui-kit.workspace = true

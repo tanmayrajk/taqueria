@@ -218,6 +218,23 @@ pub fn fetch(url: &str) -> Option<Arc<[u8]>> {
     if let Some(b) = blobs().lock().unwrap().get(key) {
         return Some(b);
     }
+    // Different decode sizes can request the same source concurrently. Share the fetch
+    // without holding the blob cache lock across disk or network I/O.
+    type FetchLocks = Mutex<HashMap<u64, std::sync::Weak<Mutex<()>>>>;
+    static FETCH_LOCKS: OnceLock<FetchLocks> = OnceLock::new();
+    let gate = {
+        let mut locks = FETCH_LOCKS.get_or_init(Default::default).lock().unwrap();
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        locks.get(&key).and_then(std::sync::Weak::upgrade).unwrap_or_else(|| {
+            let lock = Arc::new(Mutex::new(()));
+            locks.insert(key, Arc::downgrade(&lock));
+            lock
+        })
+    };
+    let _guard = gate.lock().unwrap();
+    if let Some(b) = blobs().lock().unwrap().get(key) {
+        return Some(b);
+    }
     let path = disk_dir().map(|d| d.join(format!("{key:016x}")));
     let on_disk = path.as_ref().and_then(|p| std::fs::read(p).ok()).filter(|b| !b.is_empty());
     let bytes: Arc<[u8]> = match on_disk {

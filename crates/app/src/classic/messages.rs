@@ -36,7 +36,6 @@ pub(crate) const GROUP_GAP: i64 = 300;
 /// A centered time row appears after a silence longer than this.
 pub(crate) const TIME_GAP: i64 = 900;
 /// The reaction set.
-pub(crate) const REACTIONS: [char; 6] = mock::REACTIONS;
 /// Inner (joined) bubble corner.
 pub(crate) const JOINED: gpui_kit::Pixels = gpui_kit::px(4.);
 
@@ -96,8 +95,12 @@ pub(crate) struct Pane {
     pub(crate) flight: Option<(u64, Animated<f32>)>,
     /// Sent messages Instagram refused ("Couldn't send · Retry").
     pub(crate) failed: HashSet<u64>,
-    /// Row whose More menu is open.
+    /// Optimistic text messages whose send request is still in flight.
+    pub(crate) in_flight: HashSet<u64>,
+    /// Row whose More / right-click menu is open, its optional cursor position, and its fade spring.
     pub(crate) menu: Option<usize>,
+    pub(crate) menu_pos: Option<gpui_kit::Point<gpui_kit::Pixels>>,
+    pub(crate) menu_p: Animated<f32>,
     /// Messages that arrived while scrolled up, and the "New messages" pill / jump-down circle springs.
     pub(crate) unread: usize,
     pub(crate) pill: Animated<f32>,
@@ -106,6 +109,11 @@ pub(crate) struct Pane {
     /// when a failed fetch may retry.
     pub(crate) older_cursor: Option<String>,
     pub(crate) loading_older: bool,
+    pin_jump: Option<(u64, HashSet<String>)>,
+    pin_context_loading: bool,
+    jumped_to_pin: bool,
+    latest_window: Option<(Vec<Message>, Option<String>)>,
+    pin_history: Option<PinHistory>,
     pub(crate) older_retry: Option<std::time::Instant>,
     /// The first message you hadn't read when you opened the chat (the divider goes above it).
     pub(crate) unread_from: Option<u64>,
@@ -113,7 +121,20 @@ pub(crate) struct Pane {
     pub(crate) load_err: Option<String>,
 }
 
+struct PinHistory {
+    anchor: u64,
+    newer_cursor: Option<String>,
+    loading_newer: bool,
+    newer_retry: Option<std::time::Instant>,
+    /// Don't request another page from the same viewport just because rows were appended.
+    newer_page_top: Option<gpui_kit::ListOffset>,
+}
+
 impl Pane {
+    pub(crate) fn jump_down_visibility(&self) -> f32 {
+        if self.latest_window.is_some() { 1. } else { self.down.value() }
+    }
+
     pub(crate) fn new(thread: Thread) -> Self {
         Self {
             thread,
@@ -134,18 +155,47 @@ impl Pane {
             pops: HashMap::new(),
             flight: None,
             failed: HashSet::new(),
+            in_flight: HashSet::new(),
             full_picker: None,
             reactors_open: None,
             menu: None,
+            menu_pos: None,
+            menu_p: Animated::fade(0.0, Spring::MORPH),
             unread: 0,
             pill: Animated::fade(0.0, Spring::SNAPPY),
             down: Animated::fade(0.0, Spring::SNAPPY),
             older_cursor: None,
             loading_older: false,
             older_retry: None,
+            pin_jump: None,
+            pin_context_loading: false,
+            jumped_to_pin: false,
+            latest_window: None,
+            pin_history: None,
             unread_from: None,
             load_err: None,
         }
+    }
+
+    pub(crate) fn open_menu(&mut self, row_ix: usize, pos: Option<gpui_kit::Point<gpui_kit::Pixels>>) {
+        if self.menu != Some(row_ix) || self.menu_pos != pos || self.menu_p.target() == 0.0 {
+            self.menu = Some(row_ix);
+            self.menu_pos = pos;
+            self.menu_p.snap(0.0);
+            self.menu_p.animate_to(1.0);
+        }
+    }
+
+    pub(crate) fn close_menu(&mut self) {
+        if self.menu.is_some() && self.menu_p.target() > 0.0 {
+            self.menu_p.animate_to(0.0);
+        }
+    }
+
+    pub(crate) fn clear_menu(&mut self) {
+        self.menu = None;
+        self.menu_pos = None;
+        self.menu_p.snap(0.0);
     }
 
     pub(crate) fn rebuild_rows(&mut self) {
@@ -205,7 +255,8 @@ impl Pane {
         self.messages = older;
         self.older_cursor = next;
         // Row indices all shift: close anything pinned to one.
-        (self.hovered, self.picker, self.full_picker, self.reactors_open, self.menu) = (None, None, None, None, None);
+        (self.hovered, self.picker, self.full_picker, self.reactors_open) = (None, None, None, None);
+        self.clear_menu();
         self.rebuild_rows();
         // The old rows keep their order at the end; everything above them is new.
         let added = self.rows.len().saturating_sub(old_len);
@@ -390,6 +441,37 @@ impl MessagesView {
 // listener): attach a copied image or files, else paste the text.
 gpui_kit::actions!(messages, [PasteMedia]);
 
+/// Slide-right-to-reply gesture thresholds (logical px).
+const REPLY_DRAG_DEADZONE: f32 = 6.0;
+const REPLY_DRAG_TRIGGER: f32 = 44.0;
+const REPLY_DRAG_MAX: f32 = 68.0;
+
+fn reply_drag_offset(dx: f32) -> f32 {
+    let d = (dx - REPLY_DRAG_DEADZONE).max(0.0);
+    let offset = if d <= REPLY_DRAG_TRIGGER {
+        d
+    } else {
+        REPLY_DRAG_TRIGGER + (d - REPLY_DRAG_TRIGGER) * 0.35
+    };
+    offset.min(REPLY_DRAG_MAX)
+}
+
+pub(crate) struct ReplyDrag {
+    pub(crate) message_id: u64,
+    pub(crate) msg_ix: usize,
+    pub(crate) reply_name: SharedString,
+    pub(crate) start_x: f32,
+    pub(crate) offset: f32,
+}
+
+pub(crate) struct SendingUpload {
+    pub(crate) id: u64,
+    pub(crate) thread_id: u64,
+    pub(crate) label: SharedString,
+    pub(crate) done: usize,
+    pub(crate) total: usize,
+}
+
 pub struct MessagesView {
     pub(crate) threads: Option<Vec<Thread>>,
     /// Your music note's 30 s preview (your note itself is `my_note`).
@@ -429,6 +511,11 @@ pub struct MessagesView {
     pub(crate) reply_to: Option<SharedString>,
     /// The message being replied to (sent with Instagram's reply link).
     pub(crate) reply_msg: Option<Message>,
+    /// Slide-right-to-reply drag in progress.
+    pub(crate) reply_drag: Option<ReplyDrag>,
+    /// In-flight media / GIF / voice uploads shown above the composer.
+    pub(crate) sending_uploads: Vec<SendingUpload>,
+    next_upload_id: u64,
     /// The "Requests" folder; `None` until loaded.
     pub(crate) request_threads: Option<Vec<Thread>>,
     /// Instagram's "Hidden requests" (filtered as possibly offensive or unwanted), and whether
@@ -597,7 +684,8 @@ impl LiveWatch {
         let thread = move |_: &str| {
             let Some(th) = o.lock().unwrap().clone() else { return Ok(Vec::new()) };
             let messages = data.messages(&th);
-            let fp = vec![DirectMessage { id: th.id.to_string(), sender_fbid: String::new(), text: Some(format!("{messages:?}")), timestamp_ms: 0, ..Default::default() }];
+            let pins = data.message_pins(th.id).map(|ids| ids.into_iter().map(|id| (id, data.message_pin_preview(th.id, id))).collect::<Vec<_>>());
+            let fp = vec![DirectMessage { id: th.id.to_string(), sender_fbid: String::new(), text: Some(format!("{messages:?}{pins:?}")), timestamp_ms: 0, ..Default::default() }];
             *ft.lock().unwrap() = Some((th.id, messages));
             Ok(fp)
         };
@@ -705,7 +793,15 @@ impl MessagesView {
         let load = cx.spawn(async move |this, cx| {
             let fresh = cx.background_spawn({
                 let data = data.clone();
-                async move { (data.threads_page(), data.my_note(), data.notes_tray()) }
+                async move { data.threads_page() }
+            });
+            let note = cx.background_spawn({
+                let data = data.clone();
+                async move { data.my_note() }
+            });
+            let tray = cx.background_spawn({
+                let data = data.clone();
+                async move { data.notes_tray() }
             });
             // Last launch's inbox from disk, until the real one lands.
             let cached = cx.background_spawn(async move { data.cached_threads() }).await;
@@ -723,12 +819,9 @@ impl MessagesView {
                 })
                 .ok();
             }
-            let ((threads, next), my_note, tray) = fresh.await;
+            let (threads, next) = fresh.await;
             this.update(cx, |v, cx| {
                 crate::classic::data::refresh_users(cx);
-                v.my_note = my_note;
-                v.my_note_audio = tray.iter().find(|(u, ..)| *u == 0).and_then(|(.., a)| a.clone());
-                v.tray = tray.into_iter().filter(|(u, ..)| *u != 0).collect();
                 v.inbox_next = next;
                 crate::ink::quick_send::refresh(&threads, cx);
                 let mut threads = threads;
@@ -736,8 +829,15 @@ impl MessagesView {
                 v.inbox.reset(threads.len());
                 v.threads = Some(threads);
                 cx.notify();
-            })
-            .ok();
+            }).ok();
+            let (my_note, tray) = (note.await, tray.await);
+            this.update(cx, |v, cx| {
+                crate::classic::data::refresh_users(cx);
+                v.my_note = my_note;
+                v.my_note_audio = tray.iter().find(|(u, ..)| *u == 0).and_then(|(.., a)| a.clone());
+                v.tray = tray.into_iter().filter(|(u, ..)| *u != 0).collect();
+                cx.notify();
+            }).ok();
         });
         Self {
             threads: None,
@@ -762,6 +862,9 @@ impl MessagesView {
             mute: HashMap::new(),
             reply_to: None,
             reply_msg: None,
+            reply_drag: None,
+            sending_uploads: Vec::new(),
+            next_upload_id: 0,
             request_threads: None,
             hidden_threads: Vec::new(),
             show_hidden: false,
@@ -886,7 +989,11 @@ impl MessagesView {
         if let Some(old) = self.pane.take() {
             if !old.loading && !is_draft(old.thread.id) {
                 self.recent.retain(|(i, _)| *i != old.thread.id);
-                let recent = Recent { messages: old.messages.clone(), older_cursor: old.older_cursor.clone(), top: old.list.logical_scroll_top(), following: old.list.is_following_tail(), draft };
+                let recent = if let Some((messages, older_cursor)) = &old.latest_window {
+                    Recent { messages: messages.clone(), older_cursor: older_cursor.clone(), top: Default::default(), following: true, draft }
+                } else {
+                    Recent { messages: old.messages.clone(), older_cursor: old.older_cursor.clone(), top: old.list.logical_scroll_top(), following: old.list.is_following_tail(), draft }
+                };
                 self.recent.push((old.thread.id, recent));
                 if self.recent.len() > RECENT_CHATS {
                     self.recent.remove(0);
@@ -897,6 +1004,7 @@ impl MessagesView {
             self.leaving = Some((old, fade));
         }
         self.reply_to = None;
+        self.reply_drag = None;
         let mut pane = Pane::new(thread.clone());
         pane.appear.animate_to(1.0);
         // Seen recently: show it right away, where you left it, while it refreshes below.
@@ -1030,27 +1138,96 @@ impl MessagesView {
         let Some(cursor) = p.older_cursor.clone() else { return };
         p.loading_older = true;
         let (data, thread, id) = (cx.global::<Data>().0.clone(), p.thread.clone(), p.thread.id);
+        let anchor = p.pin_history.as_ref().map(|history| history.anchor);
         cx.spawn(async move |this, cx| {
             let c = cursor.clone();
-            let (older, next) = cx.background_spawn(async move { data.older_messages(&thread, &c) }).await;
+            let (older, next) = cx.background_spawn(async move {
+                match anchor {
+                    Some(anchor) => data.pin_history_page(&thread, anchor, net::api::AnchorDirection::Older, &c)
+                        .unwrap_or_else(|_| (Vec::new(), Some(c))),
+                    None => data.older_messages(&thread, &c),
+                }
+            }).await;
             this.update(cx, |v, cx| {
-                let Some(p) = v.pane.as_mut().filter(|p| p.thread.id == id) else { return };
+                let Some(p) = v.pane.as_mut().filter(|p| p.thread.id == id && p.loading_older
+                    && p.pin_history.as_ref().map(|history| history.anchor) == anchor
+                    && p.older_cursor.as_deref() == Some(cursor.as_str())) else { return };
                 p.loading_older = false;
                 if older.is_empty() && next.as_deref() == Some(cursor.as_str()) {
                     p.older_retry = Some(std::time::Instant::now() + Duration::from_secs(3));
+                    if !p.pin_context_loading && p.pin_jump.take().is_some() {
+                        crate::classic::shell::toast(cx, "Couldn't load older messages", "Click the pin again in a moment to retry.", 3);
+                    }
+                    cx.notify();
                     return;
                 }
+                if let Some((_, visited)) = p.pin_jump.as_mut() { visited.insert(cursor); }
                 if let (Some(first), Some(newest)) = (p.messages.first(), older.iter().map(|m| m.sent_at).max())
                     && newest > first.sent_at
                 {
                     eprintln!("[dm] older page isn't older ({newest} > {}): check the paging direction", first.sent_at);
                 }
                 p.prepend(older, next);
+                v.continue_pin_jump(cx);
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    fn load_newer_pin_history(&mut self, cx: &mut Context<Self>) {
+        let Some(pane) = self.pane.as_mut() else { return };
+        let Some(history) = pane.pin_history.as_mut() else { return };
+        if history.loading_newer || history.newer_retry.is_some_and(|until| until > std::time::Instant::now()) { return; }
+        let Some(cursor) = history.newer_cursor.clone() else { return };
+        let top = pane.list.logical_scroll_top();
+        if history.newer_page_top.is_some_and(|last| {
+            top.item_ix < last.item_ix || (top.item_ix == last.item_ix && top.offset_in_item <= last.offset_in_item)
+        }) { return; }
+        // Virtualized rows are rendered outside the viewport too; don't page on overscan alone.
+        let remaining = pane.list.max_offset_for_scrollbar().y + pane.list.scroll_px_offset_for_scrollbar().y;
+        if remaining > px(120.) { return; }
+        history.loading_newer = true;
+        let anchor = history.anchor;
+        let thread = pane.thread.clone();
+        let id = thread.id;
+        let data = cx.global::<Data>().0.clone();
+        cx.spawn(async move |view, cx| {
+            let c = cursor.clone();
+            let result = cx.background_spawn(async move { data.pin_history_page(&thread, anchor, net::api::AnchorDirection::Newer, &c) }).await;
+            let _ = view.update(cx, |this, cx| {
+                let Some(pane) = this.pane.as_mut().filter(|pane| pane.thread.id == id) else { return };
+                let Some(history) = pane.pin_history.as_mut().filter(|history| history.anchor == anchor && history.loading_newer
+                    && history.newer_cursor.as_deref() == Some(cursor.as_str())) else { return };
+                history.loading_newer = false;
+                match result {
+                    Ok((mut messages, next)) => {
+                        history.newer_cursor = next;
+                        messages.retain(|m| !pane.messages.iter().any(|old| old.id == m.id));
+                        if !messages.is_empty() {
+                            pane.list.set_follow_mode(gpui_kit::FollowMode::Normal);
+                            // At the bottom a bottom-aligned list reports a past-the-end offset.
+                            // Resolve it to the actual top visible row before growing the list.
+                            if pane.list.logical_scroll_top().item_ix >= pane.rows.len() {
+                                let height = pane.list.viewport_bounds().size.height;
+                                if height > px(0.) { pane.list.scroll_by(-height); }
+                            }
+                            let top = pane.list.logical_scroll_top();
+                            pane.messages.extend(messages);
+                            pane.rebuild_rows();
+                            pane.list.scroll_to(top);
+                            if let Some(history) = pane.pin_history.as_mut() { history.newer_page_top = Some(top); }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[pin history] {err}");
+                        history.newer_retry = Some(std::time::Instant::now() + Duration::from_secs(3));
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 
     /// Live inbox refresh: newest list from Instagram, the open thread stays read.
@@ -1161,6 +1338,11 @@ impl MessagesView {
     pub(crate) fn apply_thread(&mut self, id: u64, server: Vec<Message>, cx: &mut Context<Self>) {
         let watching = self.visible && self.focused;
         let Some(p) = self.pane.as_mut().filter(|p| p.thread.id == id && !p.loading) else { return };
+        if let Some((latest, _)) = p.latest_window.as_mut() {
+            *latest = merge_pending(latest, server);
+            cx.notify();
+            return;
+        }
         // Read receipts: a new message from them while you're looking at the chat is read.
         let newest_theirs = server.iter().filter(|m| !m.from_me).map(|m| m.id).last();
         let had = |mid: u64| p.messages.iter().any(|m| m.id == mid);
@@ -1202,6 +1384,7 @@ impl MessagesView {
     }
 
     pub(crate) fn send_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_latest_window();
         crate::classic::presence::stop_typing(cx);
         let text = self.composer.read(cx).value().trim().to_string();
         if !self.attachments.is_empty() {
@@ -1269,6 +1452,9 @@ impl MessagesView {
     pub(crate) fn deliver(&mut self, thread: Thread, id: u64, text: String, reply: Option<Message>, cx: &mut Context<Self>) {
         let data = cx.global::<Data>().0.clone();
         let tid = thread.id;
+        if let Some(p) = self.pane.as_mut().filter(|p| p.thread.id == tid) {
+            p.in_flight.insert(id);
+        }
         let (thread_again, text_again, reply_again) = (thread.clone(), text.clone(), reply.clone());
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -1280,6 +1466,9 @@ impl MessagesView {
                 })
                 .await;
             this.update(cx, |v, cx| {
+                if let Some(p) = v.pane.as_mut().filter(|p| p.thread.id == tid) {
+                    p.in_flight.remove(&id);
+                }
                 match result {
                     Ok(()) => {
                         if let Some(l) = &v.live {
@@ -1617,11 +1806,12 @@ impl MessagesView {
             return;
         };
         if let Some(p) = self.pane.as_mut() {
-            p.menu = None;
+            p.close_menu();
         }
         self.editing = Some(mid);
         self.reply_to = None;
         self.reply_msg = None;
+        self.reply_drag = None;
         self.composer.update(cx, |c, cx| {
             c.set_value(text, window, cx);
             c.focus(window, cx);
@@ -1658,7 +1848,7 @@ impl MessagesView {
     /// Unsend one of your messages: gone at once, back if Instagram refuses.
     pub(crate) fn unsend(&mut self, mid: u64, cx: &mut Context<Self>) {
         let Some(p) = self.pane.as_mut() else { return };
-        p.menu = None;
+        p.clear_menu();
         let Some(i) = p.messages.iter().position(|m| m.id == mid) else { return };
         let msg = p.messages.remove(i);
         p.rebuild_rows();
@@ -1735,6 +1925,9 @@ impl MessagesView {
         if let Some(t) = self.threads.as_mut().and_then(|l| l.iter_mut().find(|t| t.id == tid)) {
             t.muted = on;
         }
+        if let Some(p) = self.pane.as_mut().filter(|p| p.thread.id == tid) {
+            p.thread.muted = on;
+        }
         crate::classic::shell::toast(cx, if on { "Chat muted" } else { "Chat unmuted" }, "", 0);
         let this = cx.entity().downgrade();
         crate::classic::data::act(
@@ -1743,6 +1936,12 @@ impl MessagesView {
             move |cx| {
                 let _ = this.update(cx, |v, cx| {
                     v.mute.insert(tid, !on);
+                    if let Some(t) = v.threads.as_mut().and_then(|l| l.iter_mut().find(|t| t.id == tid)) {
+                        t.muted = !on;
+                    }
+                    if let Some(p) = v.pane.as_mut().filter(|p| p.thread.id == tid) {
+                        p.thread.muted = !on;
+                    }
                     cx.notify();
                 });
             },
@@ -1845,10 +2044,16 @@ impl MessagesView {
         let Some(id) = target else {
             return crate::classic::shell::toast(cx, "That message is further back", "Scroll up to load older messages.", 2);
         };
-        if let Some(row) = p.rows.iter().position(|r| matches!(r, Row::Msg { ix, .. } if p.messages[*ix].id == id)) {
-            p.list.set_follow_mode(gpui_kit::FollowMode::Normal);
-            p.list.scroll_to_reveal_item(row);
-        }
+        self.reveal_message(id, cx);
+    }
+
+    fn reveal_message(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(p) = self.pane.as_mut() else { return };
+        let Some(row) = p.rows.iter().position(|r| matches!(r, Row::Msg { ix, .. } if p.messages[*ix].id == id)) else {
+            return crate::classic::shell::toast(cx, "Message not loaded", "Scroll up to load older messages.", 2);
+        };
+        p.list.set_follow_mode(gpui_kit::FollowMode::Normal);
+        p.list.scroll_to_reveal_item(row);
         p.flash = Some(id);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
@@ -2046,6 +2251,40 @@ impl MessagesView {
         )
     }
 
+    /// Close whichever message menu or emoji picker is open; returns true if something closed.
+    pub(crate) fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.emoji_open {
+            self.toggle_emoji(false, cx);
+            self.composer.update(cx, |c, cx| c.focus(window, cx));
+            return true;
+        }
+        if let Some(p) = self.pane.as_mut() {
+            let had_menu = p.menu.is_some() && p.menu_p.target() > 0.0;
+            let had_picker = p.picker.is_some() && p.pick.target() > 0.0;
+            let changed = had_menu || p.full_picker.is_some() || had_picker || p.reactors_open.is_some();
+            if changed {
+                p.full_picker = None;
+                p.reactors_open = None;
+                if had_menu {
+                    p.close_menu();
+                }
+                if had_picker {
+                    p.pick.animate_to(0.0);
+                }
+                cx.notify();
+                return true;
+            }
+        }
+        let in_composer = gpui_kit::Focusable::focus_handle(self.composer.read(cx), cx).is_focused(window);
+        if in_composer && (self.reply_to.is_some() || self.reply_msg.is_some()) {
+            self.reply_to = None;
+            self.reply_msg = None;
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn on_key(&mut self, e: &gpui_kit::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let ctrl = k.modifiers.control || k.modifiers.platform;
@@ -2088,15 +2327,7 @@ impl MessagesView {
                 let Some(mid) = self.pane.as_ref().and_then(|p| p.messages.iter().rev().find(|m| m.from_me && matches!(m.body, MessageBody::Text(_)))).map(|m| m.id) else { return };
                 self.start_edit(mid, window, cx);
             }
-            "escape" if self.emoji_open || self.pane.as_ref().is_some_and(|p| p.full_picker.is_some()) => {
-                if self.emoji_open {
-                    self.toggle_emoji(false, cx);
-                    self.composer.update(cx, |c, cx| c.focus(window, cx));
-                } else if let Some(p) = self.pane.as_mut() {
-                    p.full_picker = None;
-                    cx.notify();
-                }
-            }
+            "escape" if self.dismiss_overlay(window, cx) => {}
             "escape" if self.search.is_some() || self.forwarding.is_some() || self.editing.is_some() => {
                 self.search = None;
                 self.forwarding = None;
@@ -2248,9 +2479,6 @@ impl MessagesView {
         if bytes.len() > 25 * 1024 * 1024 {
             return crate::classic::shell::toast(cx, "That file is too large", "Instagram takes files up to 25 MB.", 3);
         }
-        if self.attachments.len() >= 10 {
-            return crate::classic::shell::toast(cx, "Up to 10 files at a time", "", 2);
-        }
         let id = self.attachments.iter().map(|a| a.id).max().unwrap_or(0) + 1;
         let bytes = Arc::new(bytes);
         self.attachments.push(Attachment { id, name, mime, bytes: bytes.clone(), preview: None });
@@ -2319,8 +2547,94 @@ impl MessagesView {
         took
     }
 
+    fn start_upload(&mut self, thread_id: u64, label: impl Into<SharedString>, total: usize) -> u64 {
+        self.next_upload_id += 1;
+        let id = self.next_upload_id;
+        self.sending_uploads.push(SendingUpload { id, thread_id, label: label.into(), done: 0, total });
+        id
+    }
+
+    fn finish_upload(&mut self, id: u64) {
+        self.sending_uploads.retain(|u| u.id != id);
+    }
+
+    pub(crate) fn sending_strip(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let tid = self.pane.as_ref()?.thread.id;
+        let active: Vec<&SendingUpload> = self.sending_uploads.iter().filter(|u| u.thread_id == tid).collect();
+        if active.is_empty() {
+            return None;
+        }
+        let u = active[0];
+        let label: SharedString = if active.len() > 1 {
+            format!("{} (+{} more)", u.label, active.len() - 1).into()
+        } else if u.total > 1 {
+            let shown = (u.done + 1).min(u.total);
+            format!("Sending {shown} of {}…", u.total).into()
+        } else {
+            u.label.clone()
+        };
+        let t = theme(cx).clone();
+        let determinate = u.total > 1;
+        let frac = if determinate { (u.done as f32 / u.total as f32).clamp(0.05, 1.0) } else { 0.32 };
+        let slide = if determinate || motion::reduced_motion() {
+            0.0
+        } else {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis()) % 1100;
+            let p = now as f32 / 1100.0;
+            motion::drive(window, true);
+            p * 0.68
+        };
+        Some(
+            div()
+                .id("sending-strip")
+                .mb_2()
+                .px_3()
+                .py(px(8.))
+                .rounded(radius::LG)
+                .bg(t.surface2)
+                .border_1()
+                .border_color(t.border_subtle)
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(ui::ink::typing_dots(t.accent, window, cx))
+                        .child(div().flex_1().min_w_0().truncate().type_style(Type::Caption).text_color(t.text).child(label))
+                        .when(determinate, |d| {
+                            d.child(div().type_style(Type::Caption).text_color(t.text_secondary).child(format!("{}/{}", u.done, u.total)))
+                        }),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(px(3.))
+                        .rounded(radius::FULL)
+                        .overflow_hidden()
+                        .bg(t.surface3)
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(gpui_kit::relative(slide))
+                                .h_full()
+                                .w(gpui_kit::relative(frac))
+                                .rounded(radius::FULL)
+                                .bg(t.accent),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// Send what's attached, one after another (Instagram sends each as its own message).
     pub(crate) fn send_attachments(&mut self, cx: &mut Context<Self>) {
+        self.restore_latest_window();
         let Some(thread) = self.pane.as_ref().map(|p| p.thread.clone()) else { return };
         let files = std::mem::take(&mut self.attachments);
         if files.is_empty() {
@@ -2328,20 +2642,44 @@ impl MessagesView {
         }
         let data = cx.global::<Data>().0.clone();
         let n = files.len();
+        let label = if n == 1 {
+            if files[0].mime.starts_with("video") {
+                "Sending video…"
+            } else if files[0].mime.starts_with("image") {
+                "Sending photo…"
+            } else {
+                "Sending file…"
+            }
+        } else {
+            "Sending files…"
+        };
+        let job_id = self.start_upload(thread.id, label, n);
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    let mut failed = 0;
-                    for f in &files {
-                        if let Err(e) = data.send_photo(&thread, &f.bytes, &f.name, f.mime) {
-                            eprintln!("[action] send {}: {e}", f.name);
-                            failed += 1;
-                        }
+            let mut failed = 0;
+            for (idx, f) in files.into_iter().enumerate() {
+                let thread = thread.clone();
+                let data = data.clone();
+                let name = f.name.clone();
+                let res = cx
+                    .background_spawn(async move { data.send_photo(&thread, &f.bytes, &f.name, f.mime) })
+                    .await;
+                if let Err(e) = res {
+                    eprintln!("[action] send {name}: {e}");
+                    failed += 1;
+                }
+                let _ = this.update(cx, |v, cx| {
+                    if let Some(u) = v.sending_uploads.iter_mut().find(|u| u.id == job_id) {
+                        u.done = idx + 1;
                     }
-                    if failed == 0 { Ok(()) } else { Err(format!("{failed} of {n} didn't send.")) }
-                })
-                .await;
-            this.update(cx, |v, cx| v.sent(if n == 1 { "the file" } else { "the files" }, result, cx)).ok();
+                    cx.notify();
+                });
+            }
+            let result = if failed == 0 { Ok(()) } else { Err(format!("{failed} of {n} didn't send.")) };
+            this.update(cx, |v, cx| {
+                v.finish_upload(job_id);
+                v.sent(if n == 1 { "the file" } else { "the files" }, result, cx);
+            })
+            .ok();
         })
         .detach();
         cx.notify();
@@ -2455,7 +2793,7 @@ impl MessagesView {
             cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
             let (results, err) = cx.background_spawn(async move { net::health::track(|| data.gifs(&q, stickers)) }).await;
             // Stickers draw from their WebP directly; GIFs need a first frame from the MP4.
-            let urls: Vec<(String, String)> = results.iter().take(30).filter(|g| g.still.is_none() && !g.url.is_empty()).map(|g| (g.id.clone(), g.url.clone())).collect();
+            let urls: Vec<_> = results.iter().take(30).filter(|g| g.still.is_none() && !g.url.is_empty()).map(|g| (g.id.clone(), g.url.clone(), (g.width, g.height))).collect();
             let ok = this
                 .update(cx, |v, cx| {
                     if let Some(g) = v.gifs.as_mut() {
@@ -2468,8 +2806,13 @@ impl MessagesView {
             if !ok {
                 return;
             }
-            for (id, url) in urls {
-                let frame = cx.background_spawn(async move { net::capture::thumbnail(&url, 160) }).await;
+            for (id, url, dimensions) in urls {
+                let frame = cx.background_spawn(async move {
+                    #[cfg(all(target_os = "linux", feature = "linux-feed"))]
+                    { net::capture::thumbnail_with_aspect(&url, 160, dimensions) }
+                    #[cfg(not(all(target_os = "linux", feature = "linux-feed")))]
+                    { let _ = dimensions; net::capture::thumbnail(&url, 160) }
+                }).await;
                 let Ok(f) = frame else { continue };
                 let Some(img) = ui::assets::bgra_to_render_image(f.width, f.height, f.bgra) else { continue };
                 let still_open = this
@@ -2489,13 +2832,19 @@ impl MessagesView {
     }
 
     pub(crate) fn send_gif(&mut self, gif: crate::classic::data::GifItem, cx: &mut Context<Self>) {
+        self.restore_latest_window();
         let Some(thread) = self.pane.as_ref().map(|p| p.thread.clone()) else { return };
         let sticker = self.gifs.as_ref().is_some_and(|g| g.stickers);
         self.gifs = None;
+        let job_id = self.start_upload(thread.id, if sticker { "Sending sticker…" } else { "Sending GIF…" }, 1);
         let data = cx.global::<Data>().0.clone();
         cx.spawn(async move |this, cx| {
             let result = cx.background_spawn(async move { data.send_gif(&thread, &gif, sticker) }).await;
-            this.update(cx, |v, cx| v.sent(if sticker { "sticker" } else { "GIF" }, result, cx)).ok();
+            this.update(cx, |v, cx| {
+                v.finish_upload(job_id);
+                v.sent(if sticker { "sticker" } else { "GIF" }, result, cx);
+            })
+            .ok();
         })
         .detach();
         cx.notify();
@@ -2505,9 +2854,18 @@ impl MessagesView {
         let a = crate::classic::widgets::enter("gif-in", Spring::SNAPPY, window, cx);
         let g = self.gifs.as_ref()?;
         let t = theme(cx).clone();
+        // Match the panel's 340 px width, 12 px side padding and (Ink) 1 px borders.
+        let gap = 6.;
+        let width = (340. - 24. - if ui::ink::theme::hosting() { 2. } else { 0. } - 2. * gap) / 3.;
+        let columns_row = || div().flex().flex_row().items_start().gap(px(gap));
+        let tile_column = || div().flex().flex_col().w(px(width)).flex_shrink_0().gap(px(gap));
         let skel = g.results.is_none().then(|| {
             crate::classic::widgets::slow_skeleton("gif-skel", window, cx, |cx| {
-                div().h(px(260.)).flex().flex_row().flex_wrap().gap_1().children((0..9).map(|_| ui::skeleton(cx).size(px(104.)).rounded(radius::MD))).into_any_element()
+                columns_row().h(px(260.)).overflow_hidden().children((0..3).map(|_| {
+                    tile_column().children((0..3).map(|_| {
+                        ui::skeleton(cx).size(px(width)).flex_shrink_0().rounded(radius::MD)
+                    }))
+                })).into_any_element()
             })
         });
         let tab = |id: &'static str, label: &'static str, on: bool, stickers: bool| {
@@ -2544,38 +2902,53 @@ impl MessagesView {
                 ),
                 None => ui::empty_state("search", "No results", "", None, cx),
             },
-            Some(r) => div()
+            Some(r) => {
+                let mut columns = [const { Vec::new() }; 3];
+                let mut heights = [0.0_f32; 3];
+                for (i, item) in r.iter().take(30).enumerate() {
+                    let height = if g.stickers || item.width == 0 || item.height == 0 {
+                        width
+                    } else {
+                        width * (item.height as f32 / item.width as f32).clamp(0.65, 1.55)
+                    };
+                    let column = (0..3).min_by(|&a, &b| heights[a].total_cmp(&heights[b])).unwrap();
+                    heights[column] += height + gap;
+                    columns[column].push((i, item, height));
+                }
+                div()
                 .id("gif-grid")
-                .h(px(260.))
+                .when(ui::ink::theme::hosting(), |d| d.size_full())
+                .when(!ui::ink::theme::hosting(), |d| d.h(px(292.)))
                 .overflow_y_scroll()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .gap_1()
-                .children(r.iter().take(30).enumerate().map(|(i, item)| {
+                .child(columns_row()
+                .children(columns.into_iter().map(|column| tile_column()
+                .children(column.into_iter().map(|(i, item, height)| {
                     let thumb = g.thumbs.get(&item.id).cloned();
                     let still = item.still.as_deref().map(crate::classic::images::url_seed);
                     let it = item.clone();
-                    // New interface: GIFs fill their tile, stickers keep their shape on a clear tile.
-                    let fit = if ui::ink::theme::hosting() && !g.stickers { gpui_kit::ObjectFit::Cover } else { gpui_kit::ObjectFit::Contain };
+                    // GIF previews fill the tile; stickers keep their transparent silhouette.
+                    let fit = if g.stickers { gpui_kit::ObjectFit::Contain } else { gpui_kit::ObjectFit::Cover };
                     let tile = div()
                         .id(ElementId::NamedInteger("gif".into(), i as u64))
-                        .size(px(104.))
+                        .w(px(width))
+                        .h(px(height))
+                        .flex_shrink_0()
                         .rounded(radius::MD)
                         .overflow_hidden()
                         .bg(if ui::ink::theme::hosting() && g.stickers { gpui_kit::transparent_black() } else { t.surface2 })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| this.send_gif(it.clone(), cx)))
                         .when_some(thumb, |d, im| d.child(gpui_kit::img(gpui_kit::ImageSource::Render(im)).size_full().object_fit(fit)))
-                        .when_some(still, |d, seed| d.child(photo(ElementId::NamedInteger("gif-still".into(), i as u64), seed, 104., 104.)));
+                        .when_some(still.filter(|_| !g.thumbs.contains_key(&item.id)), |d, seed| d.child(photo(ElementId::NamedInteger("gif-still".into(), i as u64), seed, width, height).radius(radius::MD)));
                     if ui::ink::theme::hosting() {
                         // Each result fades in once, a beat after the one before.
                         ui::ink::feel::enter(ElementId::NamedInteger(if g.stickers { "sticker-in" } else { "gif-in" }.into(), item_key(&item.id)), i, tile, window, cx).into_any_element()
                     } else {
                         tile.into_any_element()
                     }
-                }))
-                .into_any_element(),
+                })))))
+                .into_any_element()
+            },
         };
         if ui::ink::theme::hosting() {
             // A fixed-size card that fades and rises 6 px once (no spring, no growing as results land).
@@ -2670,6 +3043,7 @@ impl MessagesView {
         let Some(rec) = self.recording.take() else { return };
         let Some(thread) = self.pane.as_ref().map(|p| p.thread.clone()) else { return };
         let data = cx.global::<Data>().0.clone();
+        let job_id = send.then(|| self.start_upload(thread.id, "Sending voice message…", 1));
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
@@ -2684,8 +3058,12 @@ impl MessagesView {
                     data.send_voice(&thread, &clip.m4a, &clip.amplitudes)
                 })
                 .await;
-            if send {
-                this.update(cx, |v, cx| v.sent("voice message", result, cx)).ok();
+            if let Some(id) = job_id {
+                this.update(cx, |v, cx| {
+                    v.finish_upload(id);
+                    v.sent("voice message", result, cx);
+                })
+                .ok();
             }
         })
         .detach();
@@ -2781,6 +3159,7 @@ impl MessagesView {
         let Some(p) = self.pane.as_mut() else { return };
         let (thread, tid) = (p.thread.clone(), p.thread.id);
         p.full_picker = None;
+        p.close_menu();
         let m = &mut p.messages[ix];
         let (before, before_who) = (m.reactions.clone(), m.reactors.clone());
         let mine_at = m.reactors.iter().position(|u| *u == 0);
@@ -2965,9 +3344,9 @@ impl MessagesView {
                     move |cx: &mut gpui_kit::App| drop(me.update(cx, |this, cx| f(this, id, cx)))
                 };
                 let items = vec![
-                    crate::classic::ctxmenu::item(if pinned { "Unpin" } else { "Pin" }, act(Self::toggle_pin)),
-                    crate::classic::ctxmenu::item(if muted { "Unmute" } else { "Mute" }, act(Self::toggle_mute)),
-                    crate::classic::ctxmenu::item("Delete chat", act(Self::delete_chat)).danger(),
+                    crate::classic::ctxmenu::item(if pinned { "Unpin" } else { "Pin" }, act(Self::toggle_pin)).icon("pin"),
+                    crate::classic::ctxmenu::item(if muted { "Unmute" } else { "Mute" }, act(Self::toggle_mute)).icon(if muted { "bell" } else { "bell-off" }),
+                    crate::classic::ctxmenu::item("Delete", act(Self::delete_chat)).icon("trash-2").danger(),
                 ];
                 crate::classic::shell::context_menu(cx, e.position, items);
             }))
@@ -3018,10 +3397,58 @@ impl MessagesView {
 
     // ------------------------------------------------------------------ thread rows
 
+    pub(crate) fn begin_reply(&mut self, ix: usize, reply_name: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(msg) = self.pane.as_ref().and_then(|p| p.messages.get(ix)).cloned() else { return };
+        self.editing = None;
+        self.reply_to = Some(reply_name);
+        self.reply_msg = Some(msg);
+        // Type the reply straight away, like Instagram.
+        self.composer.update(cx, |c, cx| c.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn move_reply_drag(&mut self, e: &gpui_kit::MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.reply_drag.as_mut() else { return };
+        if e.pressed_button != Some(MouseButton::Left) {
+            self.finish_reply_drag(window, cx);
+            return;
+        }
+        let dx = e.position.x.as_f32() / ui::zoom::zoom() - drag.start_x;
+        let offset = reply_drag_offset(dx);
+        if (offset - drag.offset).abs() > 0.25 {
+            drag.offset = offset;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn finish_reply_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(drag) = self.reply_drag.take() else { return false };
+        if drag.offset >= REPLY_DRAG_TRIGGER {
+            self.begin_reply(drag.msg_ix, drag.reply_name, window, cx);
+        } else if drag.offset > 0.0 {
+            cx.notify();
+        }
+        true
+    }
+
     pub(crate) fn render_row(&mut self, row_ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // Near the top: fetch the page above before you reach it.
         if row_ix < 6 {
             self.load_older_messages(cx);
+        }
+        if let Some(pane) = self.pane.as_ref().filter(|p| row_ix + 6 >= p.rows.len())
+            && let Some(history) = pane.pin_history.as_ref().filter(|h| h.newer_cursor.is_some() && !h.loading_newer)
+        {
+            let (thread, anchor) = (pane.thread.id, history.anchor);
+            let view = cx.entity().downgrade();
+            // The virtual list can still be measuring rows here; inspect scrolling after layout.
+            cx.defer(move |cx| {
+                let _ = view.update(cx, |this, cx| {
+                    if this.pane.as_ref().is_some_and(|p| p.thread.id == thread && p.pin_history.as_ref().is_some_and(|h| h.anchor == anchor)) {
+                        this.load_newer_pin_history(cx);
+                    }
+                });
+            });
         }
         let Some(p) = self.pane.as_ref() else { return div().into_any_element() };
         match p.rows.get(row_ix) {
@@ -3163,7 +3590,9 @@ impl MessagesView {
         let mine = m.from_me;
         let hit = self.search.as_ref().and_then(|s| s.hits.get(s.at)) == Some(&m.id) || self.pane.as_ref().is_some_and(|p| p.flash == Some(m.id));
         let p = self.pane.as_mut().expect("pane");
-        let menu_open = p.menu == Some(row_ix);
+        let menu_open = p.menu == Some(row_ix) && p.menu_p.value() > 0.01;
+        let menu_active = p.menu == Some(row_ix) && p.menu_p.target() > 0.0;
+        let ma = if p.menu == Some(row_ix) { p.menu_p.value() } else { 0.0 };
         let actions = if menu_open { 1.0 } else if p.hovered == Some(row_ix) { p.bar.value() } else { 0.0 };
         let failed = p.failed.contains(&m.id);
         let bar = if p.picker == Some(row_ix) { p.pick.value() } else { 0.0 };
@@ -3332,12 +3761,19 @@ impl MessagesView {
                 div()
                     .id(ElementId::Name(format!("mimg-open-{}", m.id).into()))
                     .relative()
+                    .flex_shrink_0()
+                    .w(px(w))
+                    .h(px(h))
                     .cursor_pointer()
-                    .on_mouse_down(MouseButton::Right, move |e, _, cx| crate::classic::ctxmenu::media_menu(cx, e.position, seed, None, &format!("{seed:x}")))
-                    .on_click(move |e, _, cx| {
+                    .on_click(move |e, window, cx| {
+                        if e.click_count() != 1 { return; }
                         let origin = rect.get().unwrap_or_else(|| crate::classic::media_view::origin_around(e.position(), w, h));
-                        let open = crate::classic::media_view::MediaOpen { key: format!("photo-{seed}"), seed, ratio: w / h, video: None, origin };
-                        crate::classic::media_view::click(cx, e.click_count(), open);
+                        let preview = crate::classic::images::get(
+                            crate::classic::images::ImageKey::new(seed, w, h, window.scale_factor() * ui::zoom::zoom()),
+                            cx,
+                        );
+                        let open = crate::classic::media_view::MediaOpen { key: format!("photo-{seed}"), seed, ratio: w / h, video: None, origin, preview };
+                        crate::classic::shell::open_media(cx, open);
                     })
                     .child(tracker)
                     .child(photo(ElementId::Name(format!("mimg-{}", m.id).into()), seed, w, h).radius(if ink { gpui_kit::px(12.) } else { radius::BUBBLE }))
@@ -3347,12 +3783,13 @@ impl MessagesView {
             MessageBody::Video { seed, aspect, url } => {
                 let w = 236f32.min(340. * aspect.ratio());
                 let h = w / aspect.ratio();
-                let (seed, video) = (*seed, url.clone());
+                let seed = *seed;
+                let corners = if ink { gpui_kit::px(12.) } else { radius::BUBBLE };
                 let inner = match url {
-                    Some(url) => crate::classic::widgets::video_view(ElementId::Name(format!("mvid-{}", m.id).into()), format!("dm-{}", m.id), url.clone(), seed, w, h).radius(radius::BUBBLE).into_any_element(),
-                    None => photo(ElementId::Name(format!("mvid-{}", m.id).into()), seed, w, h).radius(radius::BUBBLE).into_any_element(),
+                    Some(url) => crate::classic::widgets::video_view(ElementId::Name(format!("mvid-{}", m.id).into()), format!("dm-{}", m.id), url.clone(), seed, w, h).radius(corners).into_any_element(),
+                    None => photo(ElementId::Name(format!("mvid-{}", m.id).into()), seed, w, h).radius(corners).into_any_element(),
                 };
-                div().relative().on_mouse_down(MouseButton::Right, move |e, _, cx| crate::classic::ctxmenu::media_menu(cx, e.position, seed, video.clone(), &format!("{seed:x}"))).child(inner).when(ink, |d| d.child(media_time(&clock))).into_any_element()
+                div().relative().flex_shrink_0().w(px(w)).h(px(h)).child(inner).when(ink, |d| d.child(media_time(&clock))).into_any_element()
             }
             MessageBody::Voice { ms, url } => {
                 let key = format!("voice-{}", m.id);
@@ -3441,6 +3878,22 @@ impl MessagesView {
                     )
                     .into_any_element()
             }
+            MessageBody::Share { seed: None, title, text, .. } if title.trim().is_empty() && text.trim().is_empty() => {
+                div()
+                    .w(px(340.))
+                    .max_w(px((text_max + 2. * BUBBLE_PAD_X).max(80.)))
+                    .px(px(20.))
+                    .py(px(12.))
+                    .rounded(if ink { gpui_kit::px(16.) } else { radius::BUBBLE })
+                    .bg(if ink { ui::ink::ink().wash2 } else { t.surface2 })
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(div().type_style(Type::Message).text_color(t.text).child("Message unavailable"))
+                    .child(div().type_style(Type::Message).text_color(t.text_secondary)
+                        .child("This content may have been deleted by its owner or hidden by their privacy settings."))
+                    .into_any_element()
+            }
             MessageBody::Share { seed, aspect, title, text, avatar, reel, media_id } => {
                 let w = 220f32;
                 let h = (w / aspect.ratio()).clamp(120., 390.);
@@ -3468,11 +3921,8 @@ impl MessagesView {
                         d.child(
                             div()
                                 .relative()
-                                // The card clips to a rectangle only: the photo rounds its own bottom when it ends the card.
-                                .child({
-                                    let b = if text.is_empty() { radius::BUBBLE } else { px(0.) };
-                                    photo(ElementId::Name(format!("mshare-img-{}", m.id).into()), sd, w, h).corners(px(0.), px(0.), b, b)
-                                })
+                                // The preview keeps all four corners even when a caption follows it.
+                                .child(photo(ElementId::Name(format!("mshare-img-{}", m.id).into()), sd, w, h).radius(if ink { gpui_kit::px(12.) } else { radius::BUBBLE }))
                                 .when(*reel, |d| d.child(div().absolute().top(px(8.)).right(px(8.)).child(ui::icon("clapperboard-fill", 20., gpui_kit::white())))),
                         )
                     })
@@ -3601,18 +4051,14 @@ impl MessagesView {
                 .child(gpui_kit::deferred(gpui_kit::anchored().anchor(corner).snap_to_window_with_margin(px(8.)).child(card)).with_priority(1))
         });
 
-        // "+" on the reaction bar: any emoji.
-        let fa = if p.full_picker == Some(row_ix) { crate::classic::widgets::enter(ElementId::NamedInteger("react-picker-in".into(), m.id), Spring::SNAPPY, window, cx) } else { 0. };
-        let p = self.pane.as_mut().expect("pane");
-        let full_picker = (p.full_picker == Some(row_ix)).then(|| {
+        // "+" picks a one-off reaction without changing the presets.
+        let picker_open = p.full_picker == Some(row_ix);
+        let fa = if picker_open { crate::classic::widgets::enter(ElementId::NamedInteger("react-picker-in".into(), m.id), Spring::SNAPPY, window, cx) } else { 0. };
+        let full_picker = picker_open.then(|| {
             let msg_ix = ix;
             let this = cx.entity().downgrade();
             div()
-                .absolute()
-                .bottom(px(44. - (1. - fa) * 8.))
                 .opacity(fa)
-                .when(mine, |d| d.right_0())
-                .when(!mine, |d| d.left_0())
                 .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                     if let Some(p) = this.pane.as_mut() {
                         p.full_picker = None;
@@ -3620,8 +4066,6 @@ impl MessagesView {
                     }
                 }))
                 .child(crate::classic::emoji_picker::picker("react-picker", move |e, _, cx| {
-                    // shortcut: reactions are one codepoint end to end (Instagram call included), so a
-                    // toned or joined pick reacts with its base emoji; carry strings to send it whole.
                     if let Some(c) = e.chars().next() {
                         let _ = this.update(cx, |v, cx| v.react(msg_ix, c, cx));
                     }
@@ -3638,10 +4082,6 @@ impl MessagesView {
                         cx.notify();
                     }
                 }))
-                .absolute()
-                .top(px(-44. + (1.0 - bar) * 6.))
-                .when(mine, |d| d.right_0())
-                .when(!mine, |d| d.left_0())
                 .opacity(bar)
                 .h(px(40.))
                 .px_2()
@@ -3652,8 +4092,7 @@ impl MessagesView {
                 .flex_row()
                 .items_center()
                 .gap_1()
-                .children(REACTIONS.iter().enumerate().map(|(k, e)| {
-                    let e = *e;
+                .children(crate::settings::quick_reactions().into_iter().enumerate().map(|(k, e)| {
                     // Staggered grow (stagger): later emoji trail slightly.
                     let local = ((bar - k as f32 * 0.05) / (1.0 - 0.25)).clamp(0.0, 1.0);
                     div()
@@ -3705,69 +4144,294 @@ impl MessagesView {
             _ => None,
         };
         let can_edit = copy.is_some();
-        let ma = if menu_open { crate::classic::widgets::enter(ElementId::NamedInteger("msg-menu-in".into(), m.id), Spring::SNAPPY, window, cx) } else { 0. };
+        let thread_id = p.thread.id;
+        let can_pin = !is_draft(thread_id) && m.id <= LOCAL_IDS && !matches!(m.body, MessageBody::ViewOnce { .. });
+        let pins = (can_pin && menu_open).then(|| cx.global::<Data>().0.message_pins(thread_id)).flatten();
+        let menu_pos = menu_open.then_some(p.menu_pos).flatten();
         let more_menu = menu_open.then(|| {
-            let item = |id: &'static str, label: &'static str, enabled: bool| {
+            let menu_reply_name = reply_name.clone();
+            let tile = |id: &'static str, glyph: &'static str, label: &'static str, enabled: bool| {
                 div()
                     .id(id)
-                    .h(px(36.))
-                    .px_3()
-                    .flex()
-                    .items_center()
+                    .flex_1()
+                    .min_w_0()
+                    .py_2()
+                    .px_1()
                     .rounded(radius::MD)
-                    .type_style(Type::Callout)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .type_style(Type::Caption)
                     .text_color(if enabled { t.text } else { t.text_tertiary })
                     .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(theme_hover())))
+                    .child(ui::icon(glyph, 16., if enabled { t.text } else { t.text_tertiary }))
+                    .child(div().truncate().child(label))
+            };
+            let row = |id: &'static str, glyph: &'static str, label: &'static str, color: gpui_kit::Hsla| {
+                div()
+                    .id(id)
+                    .h(px(32.))
+                    .px(px(10.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .rounded(radius::MD)
+                    .type_style(Type::Callout)
+                    .text_color(color)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme_hover()))
+                    .child(ui::icon(glyph, 15., color))
                     .child(label)
             };
-            div()
-                .id("msg-menu")
-                .absolute()
-                .bottom(px(36. - (1. - ma) * 6.))
-                .opacity(ma)
-                .when(mine, |d| d.right_0())
-                .when(!mine, |d| d.left_0())
-                .w(px(160.))
-                .p_1()
-                .rounded(radius::LG)
-                .bg(t.surface3)
-                .shadow(t.e2())
-                .occlude()
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    if let Some(p) = this.pane.as_mut() {
-                        p.menu = None;
-                        cx.notify();
-                    }
+            let emoji_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px_1()
+                .py(px(2.))
+                .children(crate::settings::quick_reactions().into_iter().enumerate().map(|(k, e)| {
+                    let local = ((ma - k as f32 * 0.04) / (1.0 - 0.24)).clamp(0.0, 1.0);
+                    div()
+                        .id(ElementId::NamedInteger("menu-react".into(), k as u64))
+                        .size(px(30.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(radius::FULL)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme_hover()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.react(ix, e, cx);
+                        }))
+                        .child(emoji_image(e, 18. + 4. * local, cx))
                 }))
-                .child(item("menu-copy", "Copy text", copy.is_some()).on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(text) = copy.clone() {
-                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
-                    }
+                .child(
+                    div()
+                        .id("menu-react-more")
+                        .size(px(28.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(radius::FULL)
+                        .bg(theme_hover())
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(p) = this.pane.as_mut() {
+                                p.clear_menu();
+                                p.full_picker = Some(row_ix);
+                                p.pick.animate_to(0.0);
+                                cx.notify();
+                            }
+                        }))
+                        .child(ui::icon("plus", 16., t.text)),
+                );
+            let (media_img, media_vid, media_name) = match &m.body {
+                MessageBody::Image { seed, .. } => (crate::classic::images::original(*seed), None, format!("instagram_{seed:x}")),
+                MessageBody::Video { seed, url, .. } => (crate::classic::images::original(*seed), url.clone(), format!("instagram_{seed:x}")),
+                _ => (None, None, String::new()),
+            };
+            let media_open = media_vid.clone().or_else(|| media_img.clone());
+            let is_media = matches!(&m.body, MessageBody::Image { .. } | MessageBody::Video { .. });
+            let save_vid = media_vid.clone();
+            let save_img = media_img.clone();
+            let can_save = save_vid.is_some() || save_img.is_some();
+            let save_in_pin_slot = is_media && pins.is_none() && can_save;
+            let share_url = match &m.body {
+                MessageBody::Share { reel, media_id, .. } => share_link(media_id, *reel),
+                _ => None,
+            };
+            let copy_tile = if is_media {
+                let copy_img = media_img.clone();
+                tile("menu-copy-media", "copy", "Copy", copy_img.is_some())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(p) = this.pane.as_mut() {
+                            p.close_menu();
+                        }
+                        if let Some(u) = copy_img.clone() {
+                            crate::classic::ctxmenu::copy_image(cx, u);
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            } else if let Some(url) = share_url.clone() {
+                tile("menu-copy-link", "link", "Copy link", true)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(url.clone()));
+                        if let Some(p) = this.pane.as_mut() {
+                            p.close_menu();
+                        }
+                        crate::classic::shell::toast(cx, "Link copied to clipboard", "", 0);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            } else {
+                tile("menu-copy", "copy", "Copy", copy.is_some())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(text) = copy.clone() {
+                            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+                        }
+                        if let Some(p) = this.pane.as_mut() {
+                            p.close_menu();
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            };
+            let middle_tile = if let Some(pins) = pins.clone() {
+                let mid = m.id;
+                let pinned = pins.contains(&mid);
+                tile("menu-pin-message", "pin", if pinned { "Unpin" } else { "Pin" }, true)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_chat_message_pin(mid, !pinned, cx);
+                    }))
+                    .into_any_element()
+            } else if save_in_pin_slot {
+                let save_vid = save_vid.clone();
+                let save_img = save_img.clone();
+                let save_name = media_name.clone();
+                tile("menu-save-media", "download", "Save", true)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(p) = this.pane.as_mut() {
+                            p.close_menu();
+                        }
+                        if let Some(v) = save_vid.clone() {
+                            crate::classic::ctxmenu::save_video(cx, v, save_name.clone());
+                        } else if let Some(u) = save_img.clone() {
+                            crate::classic::ctxmenu::save_image(cx, u, save_name.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            } else {
+                tile("menu-pin-message", "pin", "Pin", false).into_any_element()
+            };
+            let forward_tile = tile("menu-forward", "send-horizontal", "Forward", m.id <= LOCAL_IDS).on_click({
+                let msg = m.clone();
+                cx.listener(move |this, _, _, cx| {
                     if let Some(p) = this.pane.as_mut() {
-                        p.menu = None;
+                        p.close_menu();
                     }
+                    this.forwarding = Some(msg.clone());
                     cx.notify();
+                })
+            });
+            let quick_actions = div()
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .gap_1()
+                .child(copy_tile)
+                .child(middle_tile)
+                .child(forward_tile);
+            let card = div()
+                .id("msg-menu")
+                .mt(px((1. - ma) * 6.))
+                .opacity(ma)
+                .w(px(248.))
+                .p_2()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .rounded(radius::XL)
+                .bg(t.surface3)
+                .border_1()
+                .border_color(t.border_subtle)
+                .shadow(t.e2())
+                .when(menu_active, |d| {
+                    d.occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            if let Some(p) = this.pane.as_mut() {
+                                p.close_menu();
+                                cx.notify();
+                            }
+                        }))
+                })
+                .child(emoji_row)
+                .child(div().h(px(1.)).bg(t.border_subtle).mx_1())
+                .child(quick_actions)
+                .child(div().h(px(1.)).bg(t.border_subtle).mx_1())
+                .when(is_media, |d| {
+                    let is_video = media_vid.is_some();
+                    d.when(can_save && !save_in_pin_slot, |d| {
+                        let save_vid = save_vid.clone();
+                        let save_img = save_img.clone();
+                        let save_name = media_name.clone();
+                        d.child(row("menu-save-media-row", "download", if is_video { "Save video" } else { "Save image" }, t.text).on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(p) = this.pane.as_mut() {
+                                p.close_menu();
+                            }
+                            if let Some(v) = save_vid.clone() {
+                                crate::classic::ctxmenu::save_video(cx, v, save_name.clone());
+                            } else if let Some(u) = save_img.clone() {
+                                crate::classic::ctxmenu::save_image(cx, u, save_name.clone());
+                            }
+                            cx.notify();
+                        })))
+                    })
+                    .when_some(media_open, |d, url| {
+                        d.child(row("menu-open-media", "external-link", "Open in browser", t.text).on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(p) = this.pane.as_mut() {
+                                p.close_menu();
+                            }
+                            cx.open_url(&url);
+                            cx.notify();
+                        })))
+                    })
+                })
+                .when_some(share_url, |d, url| {
+                    d.child(row("menu-open-share", "external-link", "Open in browser", t.text).on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(p) = this.pane.as_mut() {
+                            p.close_menu();
+                        }
+                        cx.open_url(&url);
+                        cx.notify();
+                    })))
+                })
+                .child(row("menu-reply", "reply", "Reply", t.text).on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(p) = this.pane.as_mut() {
+                        p.close_menu();
+                    }
+                    this.begin_reply(ix, menu_reply_name.clone(), window, cx);
                 })))
                 .when(mine && can_edit && m.id <= LOCAL_IDS, |d| {
                     let mid = m.id;
-                    d.child(item("menu-edit", "Edit", true).on_click(cx.listener(move |this, _, window, cx| this.start_edit(mid, window, cx))))
+                    d.child(row("menu-edit", "square-pen", "Edit", t.text).on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_edit(mid, window, cx);
+                    })))
                 })
-                .child(item("menu-forward", "Forward", m.id <= LOCAL_IDS).on_click({
-                    let msg = m.clone();
-                    cx.listener(move |this, _, _, cx| {
-                        if let Some(p) = this.pane.as_mut() {
-                            p.menu = None;
-                        }
-                        this.forwarding = Some(msg.clone());
-                        cx.notify();
-                    })
-                }))
                 .when(mine && m.id <= LOCAL_IDS, |d| {
                     let mid = m.id;
-                    d.child(item("menu-unsend", "Unsend", true).on_click(cx.listener(move |this, _, _, cx| this.unsend(mid, cx))))
-                })
+                    d.child(row("menu-unsend", "x", "Unsend", t.heart).on_click(cx.listener(move |this, _, _, cx| {
+                        this.unsend(mid, cx);
+                    })))
+                });
+            if let Some(pos) = menu_pos {
+                gpui_kit::deferred(gpui_kit::anchored().position(pos).snap_to_window_with_margin(px(8.)).child(card)).with_priority(2).into_any_element()
+            } else {
+                let corner = if mine { gpui_kit::Anchor::BottomRight } else { gpui_kit::Anchor::BottomLeft };
+                div()
+                    .absolute()
+                    .bottom(px(36. - (1. - ma) * 6.))
+                    .when(mine, |d| d.right_0())
+                    .when(!mine, |d| d.left_0())
+                    .child(gpui_kit::deferred(gpui_kit::anchored().anchor(corner).snap_to_window_with_margin(px(8.)).child(card)).with_priority(2))
+                    .into_any_element()
+            }
         });
-        let hover_actions = (actions > 0.01).then(|| {
+        let reacting = reaction_bar.is_some() || picker_open || menu_open;
+        let hover_actions = (actions > 0.01 || reacting).then(|| {
+            // Anchor both pickers to the React button, not the top of the message.
+            let popup = |child: AnyElement, offset: f32| {
+                div().absolute().left_0().top(px(offset)).child(gpui_kit::deferred(
+                    gpui_kit::anchored().anchor(gpui_kit::Anchor::BottomLeft)
+                        .snap_to_window_with_margin(px(8.)).child(child),
+                ).with_priority(1))
+            };
             div()
                 .relative()
                 .w(px(96.))
@@ -3776,25 +4440,36 @@ impl MessagesView {
                 .flex()
                 .flex_row()
                 .when(mine, |d| d.justify_end())
-                .opacity(actions)
-                .child(IconButton::new("react", "smile-plus").side(16.).tooltip("React").on_click(cx.listener(move |this, _, _, cx| this.open_picker(row_ix, cx))))
+                .opacity(if reacting { 1. } else { actions })
+                .child(div().relative().flex_shrink_0()
+                    .child(IconButton::new("react", "smile-plus").side(16.).tooltip("React").on_click(cx.listener(move |this, _, _, cx| this.open_picker(row_ix, cx))))
+                    .children(reaction_bar.map(|bar_element| popup(bar_element.into_any_element(), -4. + (1. - bar) * 6.)))
+                    .children(full_picker.map(|picker| popup(picker.into_any_element(), -4. + (1. - fa) * 8.))))
                 .child(IconButton::new("reply", "reply").side(16.).tooltip("Reply").on_click(cx.listener(move |this, _, window, cx| {
-                    this.reply_to = Some(reply_name.clone());
-                    this.reply_msg = this.pane.as_ref().and_then(|p| p.messages.get(ix)).cloned();
-                    // Type the reply straight away, like Instagram.
-                    this.composer.update(cx, |c, cx| c.focus(window, cx));
-                    cx.notify();
+                    this.begin_reply(ix, reply_name.clone(), window, cx);
                 })))
                 .child(IconButton::new("more", "ellipsis").side(16.).tooltip("More").on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(p) = this.pane.as_mut() {
                         // Open only: a click on More while open is also the menu's click-outside.
-                        p.menu = Some(row_ix);
+                        p.open_menu(row_ix, None);
                         cx.notify();
                     }
                 })))
                 .children(more_menu)
         });
-        let (before, after) = if mine { (hover_actions, None) } else { (None, hover_actions) };
+        let drag_offset = self.reply_drag.as_ref().filter(|d| d.message_id == m.id).map_or(0.0, |d| d.offset);
+        let drag_ready = drag_offset >= REPLY_DRAG_TRIGGER;
+        let drag_progress = (drag_offset / REPLY_DRAG_TRIGGER).clamp(0.0, 1.0);
+        let drag_msg_id = m.id;
+        let drag_reply_name: SharedString = if mine { "yourself".into() } else { sender_name.clone().into() };
+        let (before, after) = if drag_offset > 0.0 {
+            (None, None)
+        } else if mine {
+            (hover_actions, None)
+        } else {
+            (None, hover_actions)
+        };
+        let sending = mine && !failed && p.in_flight.contains(&m.id);
         let reacted = !m.reactions.is_empty();
 
         div()
@@ -3802,7 +4477,7 @@ impl MessagesView {
             .w_full()
             .px(px(if ink { 24. } else { 16. }))
             .pt(px(if first { if ink { 8. } else { 6. } } else { 1. }))
-            .pb(px(if reacted && !seen && !failed { 16. } else { 1. }))
+            .pb(px(if reacted && !seen && !failed { 16. } else if matches!(&m.body, MessageBody::Image { .. } | MessageBody::Video { .. } | MessageBody::Share { .. }) { 4. } else { 1. }))
             .flex()
             .flex_row()
             .items_end()
@@ -3873,23 +4548,74 @@ impl MessagesView {
                     })
                     // React · Reply · More sit beside the bubble itself, centered on it (not on the name
                     // or reply quote above it, which pulled them off-center).
-                    .child(div().flex().flex_row().items_center().children(before).child(
+                    .child(
                         div()
-                            .id("bubble")
                             .relative()
-                            // The Ctrl+F match on screen.
-                            .when(hit, |d| d.rounded(radius::BUBBLE).border_2().border_color(t.accent))
-                            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
-                                if e.click_count() == 2 {
-                                    this.heart(ix, cx);
-                                }
-                            }))
-                            .child(bubble)
-                            .children(reaction)
-                            .children(reaction_bar)
-                            .children(reactors_list)
-                            .children(full_picker),
-                    ).children(after))
+                            .left(px(drag_offset))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .when(drag_offset > 0.0, |d| {
+                                let icon_size = 13.0 + drag_progress * 2.0 + if drag_ready { 1.0 } else { 0.0 };
+                                let disc = 24.0 + drag_progress * 4.0;
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(-36.))
+                                        .top_0()
+                                        .bottom_0()
+                                        .flex()
+                                        .items_center()
+                                        .opacity(drag_progress)
+                                        .child(
+                                            div()
+                                                .size(px(disc))
+                                                .rounded(radius::FULL)
+                                                .bg(if drag_ready { t.accent } else { t.surface2 })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(ui::icon("reply", icon_size, if drag_ready { gpui_kit::white() } else { t.text_secondary })),
+                                        ),
+                                )
+                            })
+                            .children(before)
+                            .child(
+                                div()
+                                    .id("bubble")
+                                    .relative()
+                                    // The Ctrl+F match on screen.
+                                    .when(hit, |d| d.rounded(radius::BUBBLE).border_2().border_color(t.accent))
+                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &gpui_kit::MouseDownEvent, _, _| {
+                                        this.reply_drag = Some(ReplyDrag {
+                                            message_id: drag_msg_id,
+                                            msg_ix: ix,
+                                            reply_name: drag_reply_name.clone(),
+                                            start_x: e.position.x.as_f32() / ui::zoom::zoom(),
+                                            offset: 0.0,
+                                        });
+                                    }))
+                                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &gpui_kit::MouseDownEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(p) = this.pane.as_mut() {
+                                            p.full_picker = None;
+                                            p.pick.snap(0.0);
+                                            p.open_menu(row_ix, Some(e.position));
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                                        if e.click_count() == 2 {
+                                            this.heart(ix, cx);
+                                        }
+                                    }))
+                                    .when(sending, |d| d.opacity(0.72))
+                                    .child(bubble)
+                                    .children(reaction)
+                                    .children(reactors_list),
+                            )
+                            .children(after),
+                    )
                     .when(failed, |d| {
                         let id = m.id;
                         let waiting = self.offline.iter().any(|q| q.1 == id);
@@ -3903,8 +4629,22 @@ impl MessagesView {
                                 .child(if waiting { "Waiting for connection…" } else { "Couldn't send · Retry" }),
                         )
                     })
+                    .when(sending, |d| {
+                        d.child(
+                            div()
+                                .mt(px(if reacted { 18. } else { 4. }))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.))
+                                .type_style(Type::Caption)
+                                .text_color(t.text_secondary)
+                                .child(ui::ink::typing_dots(t.text_secondary, window, cx))
+                                .child("Sending…"),
+                        )
+                    })
                     // Live: Instagram's read receipts. Mock: everything older than now was seen.
-                    .when(seen && !failed, |d| {
+                    .when(seen && !failed && !sending, |d| {
                         let read = seen_at.map_or(m.sent_at < mock::now(), |at| at >= m.sent_at);
                         d.child(
                             div()
@@ -3920,6 +4660,10 @@ impl MessagesView {
 
     /// Pill / circle click: spring-scroll to the newest message (the render loop finishes it).
     pub(crate) fn jump_down(&mut self, cx: &mut Context<Self>) {
+        if self.restore_latest_window() {
+            cx.notify();
+            return;
+        }
         if let Some(p) = self.pane.as_mut() {
             p.unread = 0;
             p.list.set_follow_mode(gpui_kit::FollowMode::Normal);
@@ -4004,7 +4748,7 @@ impl MessagesView {
                 }))
                 .into_any_element()
         } else {
-            let (unread, pill, down) = (p.unread, p.pill.value(), p.down.value());
+            let (unread, pill, down) = (p.unread, p.pill.value(), p.jump_down_visibility());
             let pill_el = (pill > 0.01).then(|| {
                 let label = if unread > 1 { format!("{unread} new messages") } else { "New messages".to_owned() };
                 div()
@@ -4047,6 +4791,8 @@ impl MessagesView {
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
+                        .role(gpui_kit::Role::Button)
+                        .aria_label("Jump to the newest message")
                         .on_click(cx.listener(|this, _, _, cx| this.jump_down(cx)))
                         .child(ui::icon("chevron-down", 18., t.text)),
                 )
@@ -4064,7 +4810,170 @@ impl MessagesView {
         let search = self.search_bar(window, cx);
         let pane_w = crate::classic::shell::content_w(window) - self.inbox_w - if self.details_shown(window) { 300. } else { 0. };
         let call = crate::classic::call::panel(p.thread.id, pane_w, false, window, cx);
-        div().size_full().flex().flex_col().child(header).children(call).children(search).child(body).into_any_element()
+        let pins = self.pinned_messages(p, window, cx);
+        div().size_full().flex().flex_col().child(header).children(call).children(search).children(pins).child(body).into_any_element()
+    }
+
+    fn jump_to_pin(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(p) = self.pane.as_mut() else { return };
+        if p.pin_jump.as_ref().is_some_and(|(target, _)| *target == id) { return; }
+        if p.loading || p.older_retry.is_some_and(|t| t > std::time::Instant::now()) {
+            return crate::classic::shell::toast(cx, "Chat history is still loading", "Click the pin again in a moment.", 2);
+        }
+        if p.messages.iter().any(|m| m.id == id) {
+            p.pin_jump = None;
+            p.pin_context_loading = false;
+            p.jumped_to_pin = true;
+            return self.reveal_message(id, cx);
+        }
+        p.pin_jump = Some((id, HashSet::new()));
+        p.pin_context_loading = true;
+        let thread = p.thread.clone();
+        let tid = thread.id;
+        let data = cx.global::<Data>().0.clone();
+        cx.spawn(async move |view, cx| {
+            let context = cx.background_spawn(async move { data.messages_around_pin(&thread, id) }).await;
+            let _ = view.update(cx, |this, cx| {
+                let Some(p) = this.pane.as_mut().filter(|p| p.thread.id == tid && p.pin_jump.as_ref().is_some_and(|(target, _)| *target == id)) else { return };
+                p.pin_context_loading = false;
+                if let Some(context) = context.filter(|page| page.messages.iter().any(|m| m.id == id)) {
+                    if p.latest_window.is_none() {
+                        p.latest_window = Some((std::mem::take(&mut p.messages), p.older_cursor.take()));
+                    }
+                    p.messages = context.messages;
+                    p.older_cursor = context.older_cursor;
+                    p.pin_history = Some(PinHistory { anchor: id, newer_cursor: context.newer_cursor, loading_newer: false, newer_retry: None, newer_page_top: None });
+                    p.loading_older = false;
+                    p.older_retry = None;
+                    p.scroll = None;
+                    p.hovered = None;
+                    p.clear_menu();
+                    p.picker = None;
+                    p.full_picker = None;
+                    p.reactors_open = None;
+                    p.rebuild_rows();
+                    p.list.reset(p.rows.len());
+                    this.continue_pin_jump(cx);
+                } else {
+                    let jump = p.pin_jump.take();
+                    this.restore_latest_window();
+                    if let Some(p) = this.pane.as_mut() { p.pin_jump = jump; }
+                    this.continue_pin_jump(cx);
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    fn continue_pin_jump(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = self.pane.as_mut() else { return };
+        let Some((id, visited)) = p.pin_jump.as_ref() else { return };
+        let id = *id;
+        if p.rows.iter().any(|r| matches!(r, Row::Msg { ix, .. } if p.messages[*ix].id == id)) {
+            p.pin_jump = None;
+            p.jumped_to_pin = true;
+            return self.reveal_message(id, cx);
+        }
+        if p.loading_older || p.pin_context_loading { return; }
+        if p.older_retry.is_some_and(|t| t > std::time::Instant::now()) {
+            p.pin_jump = None;
+            return crate::classic::shell::toast(cx, "Couldn't load older messages", "Click the pin again in a moment to retry.", 3);
+        }
+        if p.older_cursor.as_ref().is_some_and(|cursor| !visited.contains(cursor)) {
+            self.load_older_messages(cx);
+        } else {
+            p.pin_jump = None;
+            crate::classic::shell::toast(cx, "Couldn't find the pinned message", "Instagram didn't return it in the available chat history.", 3);
+        }
+    }
+
+    fn restore_latest_window(&mut self) -> bool {
+        let Some(p) = self.pane.as_mut() else { return false };
+        p.pin_jump = None;
+        p.pin_context_loading = false;
+        p.jumped_to_pin = false;
+        let Some((messages, cursor)) = p.latest_window.take() else { return false };
+        p.messages = messages;
+        p.older_cursor = cursor;
+        p.pin_history = None;
+        p.loading_older = false;
+        p.older_retry = None;
+        p.hovered = None;
+        p.clear_menu();
+        p.picker = None;
+        p.full_picker = None;
+        p.reactors_open = None;
+        p.scroll = None;
+        p.rebuild_rows();
+        p.list.reset(p.rows.len());
+        p.list.set_follow_mode(gpui_kit::FollowMode::Tail);
+        true
+    }
+
+    fn set_chat_message_pin(&mut self, id: u64, pin: bool, cx: &mut Context<Self>) {
+        let Some(pane) = self.pane.as_mut() else { return };
+        pane.menu = None;
+        let thread = pane.thread.clone();
+        let data = cx.global::<Data>().0.clone();
+        cx.notify();
+        if pin && data.message_pins(thread.id).is_some_and(|pins| pins.len() >= crate::settings::MESSAGE_PIN_LIMIT) {
+            return crate::classic::shell::toast(cx, "Chat pin limit reached", "Unpin a message before adding another.", 2);
+        }
+        cx.spawn(async move |view, cx| {
+            let result = cx.background_spawn(async move { data.set_message_pin(&thread, id, pin) }).await;
+            if let Err(e) = &result { eprintln!("[message pins] {e}"); }
+            let _ = view.update(cx, |_, cx| {
+                if result.is_err() {
+                    crate::classic::shell::toast(cx, if pin { "Couldn't pin message" } else { "Couldn't unpin message" }, "Try again in a moment.", 3);
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    pub(crate) fn pinned_messages(&self, pane: &Pane, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let thread = pane.thread.id;
+        let data = cx.global::<Data>().0.clone();
+        let pins = data.message_pins(thread)?;
+        let state = window.use_keyed_state(ElementId::NamedInteger("pinned-message-page".into(), thread), cx, |_, _| 0usize);
+        let index = (*state.read(cx)).min(pins.len().saturating_sub(1));
+        let id = *pins.get(index)?;
+        let (text, thumbnail) = data.message_pin_preview(thread, id).unwrap_or_default();
+        let label = text.unwrap_or_else(|| match pane.messages.iter().find(|m| m.id == id).map(|m| &m.body) {
+            Some(MessageBody::Text(text) | MessageBody::Notice(text) | MessageBody::Event(text)) => text.clone(),
+            Some(MessageBody::Share { reel: true, .. }) => "Shared reel".into(),
+            Some(MessageBody::Share { .. }) => "Shared post".into(),
+            Some(MessageBody::Image { .. }) => "Photo".into(),
+            Some(MessageBody::Video { .. }) => "Video".into(),
+            Some(MessageBody::Voice { .. }) => "Voice message".into(),
+            Some(MessageBody::Sticker { .. }) => "Sticker or GIF".into(),
+            _ => "Pinned message".into(),
+        }).split_whitespace().collect::<Vec<_>>().join(" ");
+        let t = theme(cx).clone();
+        let pages = pins.len();
+        Some(div().flex_shrink_0().px_4().py_2().flex().items_center().gap_2().bg(t.surface2).border_b_1().border_color(t.border_subtle)
+            .child(div().id(ElementId::NamedInteger("jump-to-pin".into(), id)).min_w_0().flex_1()
+                .cursor_pointer().flex().items_center().gap_2().aria_label(format!("Pinned message: {label}"))
+                .on_click(cx.listener(move |this, _, _, cx| this.jump_to_pin(id, cx)))
+                .child(ui::icon("pin", 14., t.text_secondary))
+                .when_some(thumbnail, |d, url| d.child(photo(ElementId::NamedInteger("pin-preview".into(), id), crate::images::url_seed(&url), 26., 26.).radius(radius::SM)))
+                .child(div().min_w_0().type_style(Type::Callout).text_color(t.text).truncate().child(label)))
+            .when(pane.latest_window.is_some(), |d| d.child(Pressable::new("back-to-latest-chat")
+                .px_2().py_1().child(div().type_style(Type::Caption).text_color(t.text_secondary).child("Back to latest"))
+                .on_click(cx.listener(|this, _, _, cx| this.jump_down(cx)))))
+            .when(pane.pin_jump.is_some(), |d| d.child(div().flex_shrink_0().type_style(Type::Caption).text_color(t.text_secondary).child("Finding message…")))
+            .when(pages > 1, |d| {
+                let previous = state.clone();
+                d.child(IconButton::new("previous-pin", "chevron-left").side(16.).tooltip("Previous pin")
+                    .on_click(move |_, _, cx| previous.update(cx, |page, cx| { *page = (index + pages - 1) % pages; cx.notify(); })))
+                    .child(div().type_style(Type::Caption).text_color(t.text_secondary).child(format!("{}/{pages}", index + 1)))
+                    .child(IconButton::new("next-pin", "chevron-right").side(16.).tooltip("Next pin")
+                        .on_click(move |_, _, cx| state.update(cx, |page, cx| { *page = (index + 1) % pages; cx.notify(); })))
+            })
+            .child(IconButton::new(ElementId::NamedInteger("remove-pin".into(), id), "x").side(14.).tooltip("Unpin message")
+                .on_click(cx.listener(move |this, _, _, cx| this.set_chat_message_pin(id, false, cx))))
+            .into_any_element())
     }
 
     /// Instagram's inbox header: account name, compose, a search pill, then "Messages · Requests".
@@ -4403,7 +5312,7 @@ impl MessagesView {
                             .on_click(move |e, _, cx| {
                                 let key = if video.is_some() { format!("dm-{mid}") } else { format!("photo-{seed}") };
                                 let origin = rect.get().unwrap_or_else(|| crate::classic::media_view::origin_around(e.position(), tile, tile));
-                                crate::classic::shell::open_media(cx, crate::classic::media_view::MediaOpen { key, seed, ratio, video: video.clone(), origin });
+                                crate::classic::shell::open_media(cx, crate::classic::media_view::MediaOpen { key, seed, ratio, video: video.clone(), origin, preview: None });
                             })
                             .child(tracker)
                             .child(photo(ElementId::NamedInteger("shared-img".into(), mid), seed, tile, tile))
@@ -4581,6 +5490,7 @@ impl MessagesView {
             .children(picker)
             .children(gif_panel)
             .children(recording_bar)
+            .children(self.sending_strip(window, cx))
             .children(self.attachment_tray(window, cx))
             .children(editing_bar)
             .children(reply)
@@ -4823,6 +5733,23 @@ pub(crate) fn emoji_image(e: char, side: f32, cx: &mut gpui_kit::App) -> AnyElem
     crate::classic::emoji_picker::emoji_image(e, side, cx)
 }
 
+/// Convert a numeric Instagram media id (`{pk}` or `{pk}_{user}`) to its web post/reel link.
+fn share_link(media_id: &str, reel: bool) -> Option<String> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut id: u128 = media_id.split('_').next()?.parse().ok()?;
+    if id == 0 {
+        return None;
+    }
+    let mut code = Vec::new();
+    while id > 0 {
+        code.push(ALPHABET[(id % 64) as usize]);
+        id /= 64;
+    }
+    code.reverse();
+    let code = String::from_utf8(code).ok()?;
+    Some(format!("https://www.instagram.com/{}/{code}/", if reel { "reel" } else { "p" }))
+}
+
 /// Open a post or reel shared in a chat (looked up by its media id).
 pub(crate) fn open_shared(cx: &mut gpui_kit::App, media_id: String) {
     if media_id.is_empty() {
@@ -4918,7 +5845,7 @@ impl Render for MessagesView {
                     p.list.set_follow_mode(gpui_kit::FollowMode::Tail);
                 }
             }
-            moving |= p.pick.tick() | p.pill.tick() | p.down.tick();
+            moving |= p.pick.tick() | p.menu_p.tick() | p.pill.tick() | p.down.tick();
             // Jump-down affordances: the pill while unread, else a circle once scrolled up over a screen.
             let last = p.rows.len().saturating_sub(1);
             let vp = p.list.viewport_bounds();
@@ -4932,7 +5859,8 @@ impl Render for MessagesView {
                 p.unread = 0;
             }
             // Not while a send scrolls down: the new row isn't measured yet, which reads as "far".
-            let far = !at_bottom && !p.loading && p.scroll.is_none() && remaining > vp.size.height.as_f32();
+            if at_bottom && p.latest_window.is_none() { p.jumped_to_pin = false; }
+            let far = !at_bottom && !p.loading && p.scroll.is_none() && (p.jumped_to_pin || remaining > vp.size.height.as_f32());
             let (pill, down) = (if p.unread > 0 { 1.0 } else { 0.0 }, if far && p.unread == 0 { 1.0 } else { 0.0 });
             if p.pill.target() != pill {
                 p.pill.animate_to(pill);
@@ -4940,8 +5868,8 @@ impl Render for MessagesView {
             }
             if p.down.target() != down {
                 // Gone the moment you're at the bottom; only showing up animates.
-                if down == 0.0 {
-                    p.down.snap(0.0);
+                if down == 0.0 || p.jumped_to_pin {
+                    p.down.snap(down);
                 } else {
                     p.down.animate_to(down);
                 }
@@ -4952,6 +5880,10 @@ impl Render for MessagesView {
             }
             if p.picker.is_some() && p.pick.is_settled() && p.pick.value() == 0.0 {
                 p.picker = None;
+            }
+            if p.menu.is_some() && p.menu_p.is_settled() && p.menu_p.value() == 0.0 {
+                p.menu = None;
+                p.menu_pos = None;
             }
         }
         if let Some((_, f)) = &mut self.leaving {
@@ -5100,7 +6032,7 @@ impl MessagesView {
             .flex_row()
             .when(self.split_drag.is_some(), |d| d.cursor_col_resize())
             .when(crate::classic::call::resizing(cx), |d| d.cursor_row_resize())
-            .on_mouse_move(cx.listener(move |this, e: &gpui_kit::MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(move |this, e: &gpui_kit::MouseMoveEvent, window, cx| {
                 // The call panel's height handle drags here too, so the drag survives leaving the panel.
                 if crate::classic::call::resizing(cx) {
                     crate::classic::call::resize_to(e.position.y.as_f32() / zoom, e.pressed_button == Some(MouseButton::Left), cx);
@@ -5113,16 +6045,19 @@ impl MessagesView {
                         this.inbox_w = (w0 + e.position.x.as_f32() / zoom - x0).clamp(INBOX_MIN_W, max_w);
                     }
                     cx.notify();
+                } else {
+                    this.move_reply_drag(e, window, cx);
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
                     crate::classic::call::resize_to(0., false, cx);
                     if this.split_drag.take().is_some() {
                         crate::classic::settings::save_inbox_w(this.inbox_w);
                         cx.notify();
                     }
+                    this.finish_reply_drag(window, cx);
                 }),
             )
             .child(
@@ -5237,6 +6172,27 @@ mod tests {
         let server = vec![msg(1, false, "hi"), msg(2, true, "sent ")];
         let ids: Vec<u64> = merge_pending(&local, server).iter().map(|m| m.id).collect();
         assert_eq!(ids, vec![1, 2, u64::MAX - 1]);
+    }
+
+    #[test]
+    fn reply_drag_curve_has_deadzone_trigger_and_cap() {
+        assert_eq!(reply_drag_offset(-20.0), 0.0);
+        assert_eq!(reply_drag_offset(0.0), 0.0);
+        assert_eq!(reply_drag_offset(REPLY_DRAG_DEADZONE), 0.0);
+        assert_eq!(reply_drag_offset(REPLY_DRAG_DEADZONE + 20.0), 20.0);
+        assert_eq!(reply_drag_offset(REPLY_DRAG_DEADZONE + REPLY_DRAG_TRIGGER), REPLY_DRAG_TRIGGER);
+        let past = reply_drag_offset(REPLY_DRAG_DEADZONE + REPLY_DRAG_TRIGGER + 20.0);
+        assert!(past > REPLY_DRAG_TRIGGER && past < REPLY_DRAG_MAX);
+        assert_eq!(reply_drag_offset(500.0), REPLY_DRAG_MAX);
+    }
+
+    #[test]
+    fn share_link_encodes_post_and_reel_shortcodes() {
+        assert_eq!(share_link("64", false).as_deref(), Some("https://www.instagram.com/p/BA/"));
+        assert_eq!(share_link("64_9999", true).as_deref(), Some("https://www.instagram.com/reel/BA/"));
+        assert_eq!(share_link("0", false), None);
+        assert_eq!(share_link("", true), None);
+        assert_eq!(share_link("not-an-id", false), None);
     }
 }
 

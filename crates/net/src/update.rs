@@ -5,11 +5,14 @@
 use std::path::PathBuf;
 
 use serde_json::Value;
+#[cfg(windows)]
 use sha2::{Digest, Sha256};
 
+#[cfg(windows)]
 const LATEST: &str = "https://api.github.com/repos/3otxe/taqueria/releases/latest";
 const ASSET: &str = "taqueria-setup.exe";
 /// The installer is ~32 MB; anything far past that isn't ours.
+#[cfg(windows)]
 const MAX_SETUP: usize = 200 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -48,6 +51,7 @@ pub fn newer(remote: &str, local: &str) -> bool {
 }
 
 /// A release newer than this build, if there is one. Blocking; call from a worker.
+#[cfg(windows)]
 pub fn check() -> Result<Option<Release>, String> {
     let body = crate::cdn::get_github(LATEST, 1024 * 1024)?;
     let v: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
@@ -56,6 +60,7 @@ pub fn check() -> Result<Option<Release>, String> {
 
 /// Download the release's setup into `%LOCALAPPDATA%\Lumen\updates` and verify it. Blocking.
 /// shortcut: holds the whole download in memory (~32 MB, briefly), stream to disk if it grows.
+#[cfg(windows)]
 pub fn download(r: &Release) -> Result<PathBuf, String> {
     let bytes = crate::cdn::get_github(&r.url, MAX_SETUP)?;
     let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
@@ -74,8 +79,24 @@ pub fn download(r: &Release) -> Result<PathBuf, String> {
 }
 
 /// Start the downloaded installer. It closes this app, installs over it and starts the new one.
+#[cfg(windows)]
 pub fn apply(setup: &std::path::Path) -> std::io::Result<()> {
     std::process::Command::new(setup).spawn().map(drop)
+}
+
+#[cfg(target_os = "linux")]
+pub fn check() -> Result<Option<Release>, String> {
+    Ok(None) // No installer channel for the offline preview.
+}
+
+#[cfg(target_os = "linux")]
+pub fn download(_: &Release) -> Result<PathBuf, String> {
+    Err("The Windows installer is not available on Linux".into())
+}
+
+#[cfg(target_os = "linux")]
+pub fn apply(_: &std::path::Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "Windows installer"))
 }
 
 #[cfg(test)]

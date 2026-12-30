@@ -997,6 +997,11 @@ impl AppView {
                         v.messages.update(cx, |m, cx| m.flush_offline(cx));
                         crate::classic::data::flush_offline(cx);
                     }
+                    #[cfg(target_os = "linux")]
+                    if h == net::health::Health::Online && v.health == net::health::Health::LoggedOut {
+                        v.feed.update(cx, |feed, cx| feed.refresh(cx));
+                        net::watch::poke_all();
+                    }
                     // The sign-in step moves on by itself once Instagram's login lands.
                     if h != v.health || v.onboard == Some(1) {
                         v.health = h;
@@ -1268,7 +1273,7 @@ impl AppView {
                 let on = !crate::classic::settings::game_mode();
                 crate::classic::settings::set("game_mode", on);
                 net::taskbar::GAME_MODE.store(on, std::sync::atomic::Ordering::Relaxed);
-                toast(cx, if on { "Game mode on" } else { "Game mode off" }, if on { "Quiet while a fullscreen game runs" } else { "Pop-ups show during games too" }, 2);
+                toast(cx, if cfg!(target_os = "linux") { if on { "Quiet mode on" } else { "Quiet mode off" } } else if on { "Game mode on" } else { "Game mode off" }, if cfg!(target_os = "linux") { if on { "Message pop-ups are paused." } else { "Message pop-ups are enabled." } } else if on { "Quiet while a fullscreen game runs" } else { "Pop-ups show during games too" }, 2);
             }
             13 => crate::switch_interface(crate::settings::Interface::New, cx),
             _ => {}
@@ -1399,7 +1404,7 @@ impl AppView {
             self.accounts_open = false;
         } else if self.more_open {
             self.more_open = false;
-        } else if self.section == Section::Messages && self.messages.update(cx, |m, cx| m.drop_attachment(cx)) {
+        } else if self.section == Section::Messages && self.messages.update(cx, |m, cx| m.dismiss_overlay(window, cx) || m.drop_attachment(cx)) {
         } else if self.panel.is_some() {
             self.set_panel(None, window, cx);
         }
@@ -1931,9 +1936,17 @@ impl AppView {
                         })),
                 )
             })
-            .child(caption("min", "\u{E921}", "Minimize", WindowControlArea::Min, false))
-            .child(caption("max", if maximized { "\u{E923}" } else { "\u{E922}" }, if maximized { "Restore" } else { "Maximize" }, WindowControlArea::Max, false))
-            .child(caption("close", "\u{E8BB}", "Close", WindowControlArea::Close, true))
+            .map(|bar| {
+                #[cfg(target_os = "linux")]
+                let bar = bar.child(crate::linux_caption_controls(window));
+                bar
+            })
+            .when(cfg!(windows), |bar| {
+                bar
+                    .child(caption("min", "\u{E921}", "Minimize", WindowControlArea::Min, false))
+                    .child(caption("max", if maximized { "\u{E923}" } else { "\u{E922}" }, if maximized { "Restore" } else { "Maximize" }, WindowControlArea::Max, false))
+                    .child(caption("close", "\u{E8BB}", "Close", WindowControlArea::Close, true))
+            })
     }
 
     /// Instagram's nav: items stacked from the top, More pinned to the bottom. Wide with labels from
@@ -2116,7 +2129,7 @@ impl AppView {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .tooltip(if a == ui::Accent::Windows { "Windows accent color".to_owned() } else { a.label().to_owned() })
+                                .tooltip(if a == ui::Accent::Windows { if cfg!(target_os = "linux") { "Desktop accent color".to_owned() } else { "Windows accent color".to_owned() } } else { a.label().to_owned() })
                                 .when(a == ui::Accent::Windows, |d| {
                                     // The Windows logo: four panes.
                                     d.child(div().flex().flex_col().gap(px(1.)).children((0..2).map(|_| div().flex().gap(px(1.)).children((0..2).map(|_| div().size(px(6.)).bg(on_swatch))))))
@@ -2132,10 +2145,20 @@ impl AppView {
             )
             .child(row("set-interface", "Interface: classic", "Switch to the new taqueria. You can come back any time").on_click(cx.listener(|_, _, _, cx| crate::switch_interface(crate::settings::Interface::New, cx))))
             )
+            .child(div().type_style(Type::Micro).text_color(t.text_tertiary).mt_4().child("MESSAGES"))
+            .map(|d| {
+                let (caption, buttons, drawer) = crate::classic::emoji_picker::quick_reaction_settings(window, cx);
+                d.child(div().w(px(row_w)).p_3().rounded(radius::LG).bg(t.surface2).flex().items_center().justify_between().gap_2()
+                    .child(div().flex().flex_col().gap_1()
+                        .child(div().type_style(Type::BodyStrong).text_color(t.text).child("Quick reactions"))
+                        .child(div().type_style(Type::Callout).text_color(t.text_secondary).child(caption)))
+                    .child(buttons))
+                    .children(drawer)
+            })
             .child(div().type_style(Type::Micro).text_color(t.text_tertiary).mt_4().child("APP"))
             .child({
                 let on = crate::classic::settings::tray();
-                row("set-tray", "Keep running in the tray when closed", if on { "On: closing hides taqueria; notifications keep coming" } else { "Off: closing quits taqueria" }).on_click(cx.listener(move |_, _, _, cx| {
+                row("set-tray", "Keep running in the tray when closed", if on && cfg!(target_os = "linux") { "On: closing minimizes when your desktop has a tray" } else if on { "On: closing hides taqueria; notifications keep coming" } else { "Off: closing quits taqueria" }).on_click(cx.listener(move |_, _, _, cx| {
                     crate::classic::settings::set("tray", !on);
                     cx.notify();
                 }))
@@ -2150,7 +2173,7 @@ impl AppView {
             })
             .child({
                 let on = crate::classic::settings::game_mode();
-                row("set-game", "Game mode", if on { "On: while a fullscreen game runs, no pop-ups and lighter background checks. Calls still ring." } else { "Off" }).on_click(cx.listener(move |_, _, _, cx| {
+                row("set-game", if cfg!(target_os = "linux") { "Quiet mode" } else { "Game mode" }, if on && cfg!(target_os = "linux") { "On: message pop-ups are paused; unread counts still update." } else if on { "On: while a fullscreen game runs, no pop-ups and lighter background checks. Calls still ring." } else { "Off" }).on_click(cx.listener(move |_, _, _, cx| {
                     crate::classic::settings::set("game_mode", !on);
                     net::taskbar::GAME_MODE.store(!on, std::sync::atomic::Ordering::Relaxed);
                     cx.notify();
@@ -2158,7 +2181,7 @@ impl AppView {
             })
             .child({
                 let on = crate::classic::settings::start_with_windows();
-                row("set-autostart", "Start taqueria with Windows", if on { "On: starts hidden in the tray" } else { "Off" }).on_click(cx.listener(move |_, _, _, cx| {
+                row("set-autostart", if cfg!(target_os = "linux") { "Start Taqueria at desktop login" } else { "Start taqueria with Windows" }, if on && cfg!(target_os = "linux") { "On: opens this interface with account actions enabled" } else if on { "On: starts hidden in the tray" } else { "Off" }).on_click(cx.listener(move |_, _, _, cx| {
                     match net::tray::set_start_with_windows(!on) {
                         Ok(()) => crate::classic::settings::set("start_with_windows", !on),
                         Err(e) => toast(cx, "Couldn't change that", e, 3),
@@ -2169,7 +2192,9 @@ impl AppView {
             .child(div().type_style(Type::Micro).text_color(t.text_tertiary).mt_4().child("VOICE"))
             .child({
                 let key = crate::classic::settings::ptt_key();
-                let hint = if self.ptt_capture {
+                let hint = if cfg!(target_os = "linux") {
+                    if self.ptt_capture { "Checking desktop shortcut support…" } else if key == 0 { "Off. Click to use a desktop shortcut." } else { "The desktop may ask for a shortcut on the next call." }.to_owned()
+                } else if self.ptt_capture {
                     "Press any key or mouse button… (Esc cancels)".to_owned()
                 } else if key == 0 {
                     "Off: your mic follows the mute button. Click to pick a key.".to_owned()

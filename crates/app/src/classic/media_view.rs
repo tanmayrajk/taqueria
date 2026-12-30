@@ -27,6 +27,8 @@ pub struct MediaOpen {
     pub ratio: f32,
     pub video: Option<String>,
     pub origin: Bounds<Pixels>,
+    /// The already-rendered inline photo while the full-size version loads.
+    pub preview: Option<std::sync::Arc<gpui_kit::RenderImage>>,
 }
 
 pub struct MediaViewer {
@@ -51,9 +53,9 @@ impl MediaViewer {
     pub fn new(open: MediaOpen, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let mut frame = Animated::new(open.origin, Spring::SMOOTH);
+        let mut frame = Animated::new(open.origin, Spring::SNAPPY);
         frame.animate_to(Self::fit(None, open.ratio, window));
-        let mut scrim = Animated::fade(0.0, Spring::QUICK);
+        let mut scrim = Animated::fade(0.0, Spring::SNAPPY);
         scrim.animate_to(1.0);
         Self { open, frame, scrim, closing: false, closed: false, focus, page: Default::default(), bar: Default::default(), seeking: false, started: false, close_at: None }
     }
@@ -153,7 +155,7 @@ impl Render for MediaViewer {
         }
 
         let still = images::get(ImageKey::new(self.open.seed, target.size.width.as_f32(), target.size.height.as_f32(), window.scale_factor()), cx);
-        let image = crate::classic::media::frame(window, cx, &key).or(still);
+        let image = crate::classic::media::frame(window, cx, &key).or(still).or_else(|| self.open.preview.clone());
         let corner = px(8. + (1. - open) * 8.);
 
         let controls = self.open.video.as_ref().map(|_| {

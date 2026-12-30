@@ -21,6 +21,10 @@ mod demo {
 mod images;
 mod ink;
 mod live;
+#[cfg(all(target_os = "linux", feature = "linux-feed"))]
+mod linux_feed;
+#[cfg(all(target_os = "linux", feature = "linux-feed"))]
+mod linux_tray;
 mod media;
 mod nav;
 mod presence;
@@ -156,7 +160,7 @@ impl AssetSource for Assets {
     }
 }
 
-/// Start the hidden WebView2 (in parallel with the first frame) and the live data source.
+/// Start the platform web host (in parallel with the first frame) and the live data source.
 fn start_live() -> live::InstagramDataSource {
     use std::sync::atomic::{AtomicBool, Ordering};
     static NET: std::sync::OnceLock<net::Net> = std::sync::OnceLock::new();
@@ -192,6 +196,13 @@ fn start_live() -> live::InstagramDataSource {
             }
         }
     });
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::args().any(|arg| arg == "--experimental-calls") {
+            net.enable_calls();
+        }
+        net.enable_realtime();
+    }
     let _ = NET.set(net.clone());
     if WANTS_LOGIN.load(Ordering::SeqCst) {
         net.show_login();
@@ -208,7 +219,47 @@ fn save_bounds(window: &gpui_kit::Window) {
     settings::save_window_bounds([b.origin.x.as_f32(), b.origin.y.as_f32(), b.size.width.as_f32(), b.size.height.as_f32()], max);
 }
 
+#[cfg(target_os = "linux")]
+fn linux_keep_in_tray(window: &Window, cx: &mut App) -> bool {
+    #[cfg(feature = "linux-feed")]
+    if linux_tray::available() && settings::tray() {
+        media::pause(cx);
+        window.minimize_window();
+        return true;
+    }
+    let _ = (window, cx);
+    false
+}
+
+/// Wayland compositors without server-side decorations need in-app window controls.
+#[cfg(target_os = "linux")]
+fn linux_caption_controls(window: &Window) -> impl IntoElement {
+    use gpui_kit::{Decorations, div, prelude::FluentBuilder as _};
+    let controls = window.window_controls();
+    let maximized = window.is_maximized();
+    div().flex().items_center().gap(px(4.)).when(
+        matches!(window.window_decorations(), Decorations::Client { .. }),
+        |row| {
+            use gpui_kit::StatefulInteractiveElement as _;
+            let button = |id, label, mark| {
+                div().id(id).role(gpui_kit::Role::Button).aria_label(label).w(px(32.)).h_full()
+                    .flex().items_center().justify_center().child(mark)
+            };
+            row.when(controls.minimize, |row| {
+                row.child(button("linux-min", "Minimize", "−").on_click(|_, window, _| window.minimize_window()))
+            }).when(controls.maximize, |row| {
+                row.child(button("linux-max", if maximized { "Restore" } else { "Maximize" }, "□")
+                    .on_click(|_, window, _| window.zoom_window()))
+            }).child(button("linux-close", "Close", "×").on_click(|_, window, cx| {
+                save_bounds(window);
+                if !linux_keep_in_tray(window, cx) { window.remove_window(); }
+            }))
+        },
+    )
+}
+
 /// Tray icon: Open brings the window back, Quit exits.
+#[cfg(windows)]
 fn start_tray(cx: &mut gpui_kit::App) {
     net::taskbar::GAME_MODE.store(settings::game_mode(), std::sync::atomic::Ordering::Relaxed);
     std::thread::spawn(|| {
@@ -258,8 +309,10 @@ fn start_tray(cx: &mut gpui_kit::App) {
     .detach();
 }
 
-/// Re-read Windows' app mode and accent and rebuild the theme from the saved choices.
+/// Re-read the desktop appearance and rebuild the theme from the saved choices.
 pub fn apply_appearance(cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    motion::set_reduced_motion(cx.reduce_motion() || net::accent::reduced_motion());
     let mut a = *cx.global::<ui::Appearance>();
     a.system_dark = net::accent::system_dark();
     a.windows_accent = net::accent::windows_accent().unwrap_or(a.windows_accent);
@@ -279,7 +332,7 @@ pub fn set_appearance(a: ui::Appearance, cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// Windows tells us on a worker thread when its mode or accent changes: flag it and wake a task
+/// The desktop tells us on a worker thread when its appearance changes: flag it and wake a task
 /// on the main thread that rebuilds the theme.
 fn watch_system(cx: &mut App) {
     #[derive(Default)]
@@ -312,14 +365,54 @@ fn watch_system(cx: &mut App) {
     .detach();
 }
 
+#[cfg(target_os = "linux")]
+fn linux_shared_shell() -> bool {
+    cfg!(feature = "linux-feed") && std::env::args().any(|arg| arg == "--shared-shell")
+}
+
 fn main() {
+    #[cfg(target_os = "linux")]
+    match std::env::args().nth(1).as_deref() {
+        Some("--version") => {
+            println!("taqueria {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Some("--help" | "-h") => {
+            println!("Taqueria {}\n  (no flags)                        Read-only Instagram preview\n  --enable-actions                   Enable writes in the preview\n  --shared-shell --enable-actions    Run the Windows-style Classic/Ink interface\n  --experimental-calls               Add the experimental call bridge to the shared shell\n  --demo                             Offline demo, if enabled at build time", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        _ => {}
+    }
+    #[cfg(all(target_os = "linux", not(feature = "demo")))]
+    if std::env::args().any(|arg| arg == "--demo") {
+        eprintln!("This build does not contain the offline demo. Rebuild with --features demo.");
+        std::process::exit(2);
+    }
+    #[cfg(all(target_os = "linux", feature = "linux-feed"))]
+    if !demo::on() {
+        if !linux_shared_shell() {
+            return linux_feed::run();
+        }
+        if !std::env::args().any(|arg| arg == "--enable-actions") {
+            eprintln!("--shared-shell requires --enable-actions: the Windows-style interface can send read receipts and other account changes.");
+            std::process::exit(2);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if !demo::on() && !linux_shared_shell() {
+        eprintln!("Linux currently supports offline demo mode only. Run: cargo run -p app --features demo -- --demo");
+        std::process::exit(2);
+    }
     let started = std::time::Instant::now();
     // One taqueria at a time: a second launch brings the running one back (from the tray too).
     // `--account` launches come from switching accounts, while the old process is still quitting.
-    let args: Vec<String> = std::env::args().collect();
-    // `--demo` runs beside your real taqueria (its own settings, no account, no network).
-    if !demo::on() && !net::tray::claim_single_instance(args.iter().any(|a| a == "--account"), args.iter().any(|a| a == "--background")) {
-        return;
+    #[cfg(windows)]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        // Demo runs beside the live app, with separate settings.
+        if !demo::on() && !net::tray::claim_single_instance(args.iter().any(|a| a == "--account"), args.iter().any(|a| a == "--background")) {
+            return;
+        }
     }
     gpui_kit::application().with_assets(Assets).run(move |cx: &mut App| {
         gpui_kit::init(cx);
@@ -371,8 +464,10 @@ fn main() {
         let options = WindowOptions {
             window_bounds: Some(window_bounds),
             window_min_size: Some(size(px(960.), px(620.))),
-            titlebar: Some(TitlebarOptions { title: Some(net::APP_NAME.into()), appears_transparent: true, traffic_light_position: None }),
+            titlebar: Some(TitlebarOptions { title: Some(if cfg!(target_os = "linux") && demo::on() { "taqueria — offline demo" } else { net::APP_NAME }.into()), appears_transparent: cfg!(windows), traffic_light_position: None }),
             window_background: WindowBackgroundAppearance::Opaque,
+            #[cfg(target_os = "linux")]
+            app_id: Some("taqueria".into()),
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, |window, cx| {
@@ -385,14 +480,17 @@ fn main() {
             // Closing hides Lumen to the tray (it keeps notifying); Quit from the tray menu exits.
             window.on_window_should_close(cx, |window, cx| {
                 save_bounds(window);
+                #[cfg(windows)]
                 if settings::tray() {
                     // Hidden in the tray: posts / reels / notes go quiet (calls aren't media, they keep going).
                     media::pause(cx);
                     net::tray::hide_main_window();
-                    false
-                } else {
-                    true
+                    return false;
                 }
+                #[cfg(target_os = "linux")]
+                if linux_keep_in_tray(window, cx) { return false; }
+                let _ = cx;
+                true
             });
             // Cold-start metric: time from process start to the first frame being scheduled.
             window.on_next_frame(move |_, _| eprintln!("first frame after {:?}", started.elapsed()));
@@ -400,14 +498,22 @@ fn main() {
         })
         .expect("failed to open window");
         cx.activate(true);
-        start_tray(cx);
-        // Started with Windows: stay in the tray until opened.
-        if std::env::args().any(|a| a == "--background") {
-            cx.spawn(async move |cx| {
-                cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
-                net::tray::hide_main_window();
-            })
-            .detach();
+        #[cfg(all(target_os = "linux", feature = "linux-feed"))]
+        if linux_shared_shell() && !demo::on() {
+            net::taskbar::GAME_MODE.store(settings::game_mode(), std::sync::atomic::Ordering::Relaxed);
+            linux_tray::start(cx);
+        }
+        #[cfg(windows)]
+        {
+            start_tray(cx);
+            // Started with Windows: stay in the tray until opened.
+            if std::env::args().any(|a| a == "--background") {
+                cx.spawn(async move |cx| {
+                    cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
+                    net::tray::hide_main_window();
+                })
+                .detach();
+            }
         }
     });
 }

@@ -17,7 +17,7 @@ fn main() {
     });
     let me = match rx.recv() {
         Ok(Event::Ready { user_id: Some(id) }) => id,
-        _ => return println!("not signed in"),
+        other => return println!("not signed in: {other:?}"),
     };
     let c = Client::new(net.clone());
     let v = match which.as_str() {
@@ -197,6 +197,63 @@ fn main() {
                 }
             }
             println!("no replies found");
+            return;
+        }
+        // Which audio/music/attribution keys active story frames carry (names/shapes only, no values).
+        "story-audio" => {
+            let target = std::env::args().nth(2);
+            let tray = c.story_tray().unwrap_or_default();
+            let reels: Vec<_> = match target.as_deref() {
+                Some(name) => tray.into_iter().filter(|r| r.username.eq_ignore_ascii_case(name)).collect(),
+                None => tray.into_iter().take(12).collect(),
+            };
+            if reels.is_empty() {
+                println!("no matching story reel in tray");
+            }
+            for (ri, r) in reels.iter().enumerate() {
+                let Ok(v) = c.story_reel_raw(&r.id) else {
+                    println!("reel[{ri}]: fetch failed");
+                    continue;
+                };
+                let items = v["data"]["xdt_api__v1__feed__reels_media"]["reels_media"][0]["items"].as_array().cloned().unwrap_or_default();
+                for (ii, it) in items.iter().enumerate() {
+                    let Some(obj) = it.as_object() else { continue };
+                    let top: Vec<&str> = obj.iter().filter(|(_, x)| !x.is_null()).map(|(k, _)| k.as_str()).collect();
+                    let interesting: Vec<(&str, &Value)> = obj
+                        .iter()
+                        .filter(|(k, x)| {
+                            let kl = k.to_ascii_lowercase();
+                            !x.is_null()
+                                && (kl.contains("music")
+                                    || kl.contains("audio")
+                                    || kl.contains("sound")
+                                    || kl.contains("song")
+                                    || kl.contains("clip")
+                                    || kl.contains("attrib")
+                                    || kl.contains("sticker")
+                                    || kl.contains("label")
+                                    || kl.contains("gen_ai"))
+                        })
+                        .map(|(k, x)| (k.as_str(), x))
+                        .collect();
+                    println!("reel[{ri}] item[{ii}] media_type={:?} has_audio={:?} keys={top:?}", it["media_type"], it["has_audio"]);
+                    for (k, val) in interesting {
+                        match val {
+                            Value::Object(_) => {
+                                println!("  {k} {{}}");
+                                print_shape(val, 2, 6);
+                            }
+                            Value::Array(a) if !a.is_empty() => {
+                                println!("  {k} [{}] ({} items)", if a[0].is_object() { "…" } else { "scalar" }, a.len());
+                                print_shape(&a[0], 2, 6);
+                            }
+                            Value::Array(_) => println!("  {k} [] (empty)"),
+                            Value::Bool(b) => println!("  {k} = {b}"),
+                            _ => println!("  {k} (non-null scalar)"),
+                        }
+                    }
+                }
+            }
             return;
         }
         // Your stories archive: structure only.

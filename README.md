@@ -126,7 +126,79 @@ grab `taqueria-setup.exe` from the [latest release](https://github.com/3otxe/taq
 
 taqueria needs microsofts webview2 runtime. windows 11 already has it. on windows 10 the setup tells u if its missing
 
-### from source
+### Linux preview (from source)
+
+The native UI can run on a Wayland desktop with a Vulkan driver. The **offline demo** uses sample posts and chats. For live posts and photos, see the separate [experimental read-only home feed](#experimental-read-only-home-feed) below.
+
+Install Rust through rustup, a C toolchain, `pkg-config`, and the Fontconfig and xkbcommon development packages. Then run from the repository root:
+
+```sh
+cargo run --locked -p app --features demo -- --demo
+```
+
+If rustup reports a missing manifest for a partially installed pinned toolchain, repair it or use `cargo +stable run --locked -p app --features demo -- --demo` with a current stable toolchain. Demo settings are separate and live in `${XDG_CONFIG_HOME:-$HOME/.config}/taqueria/settings-demo.json`. To show local sample photos instead of placeholders, point `LUMEN_SAMPLE_DIR` at a folder with `faces/` and `photos/` subdirectories containing JPEG or PNG files.
+
+#### Experimental read-only home feed
+
+Install `curl`, Python 3 with PyGObject, GTK 4 and WebKitGTK 6.0 introspection, and the GStreamer core and plugins-base development packages. Install the GStreamer playback plugins (base, good, bad, and libav) for H.264/AAC playback and AAC voice notes, then run:
+
+```sh
+cargo run --locked -p app --features linux-feed
+```
+
+This opens a separate native window for your home feed and inbox. **Home** shows captions and photos or video thumbnails, with carousel controls and a **Load older posts** button (up to 48 posts at a time). **Inbox** loads conversations only when you open it and lets you page through older messages. It does not send messages, mark them as read, or open disappearing media. Likes and other Instagram changes are off by default. Publishing posts and calls aren’t available in this build.
+
+**Search** finds people by name or handle. Click a result or a feed author to see their profile and recent posts. **Comments** shows the top-level comments returned for a post, without a reply box. **Browse** opens Stories, Explore, and Reels previews. Stories show photographs and video thumbnails without marking frames as seen. Explore and Reels show previews and captions. **Open video** is available when Instagram returns a regular MP4 link. **Library** opens saved posts, collections, and recent activity. Saved lists can load older pages (up to 60 posts at a time). These lists are fetched only when selected, and activity isn't marked as seen.
+
+The app shares the dedicated WebKitGTK profile with the sign-in probe below; close the probe before starting the app. Use **Sign in** if the profile has no session, or **Refresh** to reload. The offline `--demo` remains available when built with the `demo` feature.
+
+**View photo** opens a full-size image with fit and actual-size views.
+
+**Open video** is available on supported Home, Stories, Explore, Reels, profile, saved, and non-disappearing inbox items. **Play video** opens the clip inside Taqueria with pause, mute, seek, and replay controls. Playback never starts automatically in this window and stops when you leave the video screen. **Save MP4** won’t replace an existing file. Videos are staged locally before playback or saving, up to 256 MiB. Neither action sends an Instagram seen receipt.
+
+For photos, **Export PNG** opens the system save dialog and won’t overwrite an existing file. It saves locally and doesn’t change anything on Instagram. In the Linux window, use **Ctrl+1** for Home, **Ctrl+2** for Inbox, **Ctrl+3** for Browse, **Ctrl+4** for Library, **Ctrl+K** for Search, **F5** to refresh Home, and **Esc** to close the photo or video screen.
+
+#### Linux app-menu bundle
+
+Build a user-local install bundle with `bash packaging/linux/package.sh`. It writes an archive under `target/dist/`. Extract it, then run `python3 install.py check` to verify dependencies and `python3 install.py install` to add Taqueria to your application menu. It needs Python 3.11+ and the same Linux runtimes as the source build. The launcher opens read-only; no root access is needed. `python3 install.py uninstall` removes the app files without deleting the WebKit sign-in profile or settings. The bundle targets the architecture and Linux userspace it was built on; it isn't a universal static binary.
+
+#### Opt-in Linux actions
+
+The default Linux preview stays read-only. To enable account changes for a single launch:
+
+```sh
+cargo run --locked -p app --features linux-feed -- --enable-actions
+```
+
+In this mode, Home and profile posts offer **Like / Unlike**. Home also offers **Save / Unsave**, Library → Saved posts offers **Remove from saved**, comments offer **Post comment**, and existing inbox conversations offer **Send message**. Text is sent only with the labeled button, not Enter. The app updates its local view after Instagram confirms the action. If a send isn't confirmed, check the conversation or post before retrying. Opening inbox conversations still does not send read receipts.
+
+#### Windows-style interface on Linux
+
+To run the same Classic and Ink UI code as Windows against the Linux WebKitGTK session:
+
+```sh
+cargo run --locked -p app --features linux-feed -- --shared-shell --enable-actions
+# Or with the installed bundle:
+~/.local/bin/taqueria --shared-shell --enable-actions
+```
+
+This is an experimental live mode, not the read-only preview. It can send read receipts, story views, typing indicators, and explicit account changes. The shared shell uses the existing feed, Reels, inbox, and profile screens and their messaging and sharing controls. GStreamer handles embedded video, audio, and voice recording. The Linux host can use the background inbox for realtime updates and otherwise polls. Desktop notifications use the freedesktop notification service; start-at-login is opt-in through Settings. If the desktop Settings portal is available, Taqueria can follow its light/dark, accent, and reduced-motion preferences. Close other Taqueria windows using the same profile first.
+
+On desktops with a StatusNotifier host, the shared shell provides a tray icon, unread indicator, navigation, and Quit. **Keep running in the tray** minimizes rather than closes only when the tray is available. Notifications can open conversations; inline replies aren’t implemented on Linux.
+
+To try the call bridge, add `--experimental-calls` to the shared-shell command. Calls open Instagram’s own call window next to Taqueria. Microphone or camera access requires an explicit prompt, and call shortcuts depend on the desktop’s Global Shortcuts portal. This bridge is experimental and has not been verified in a live two-party call. Desktop notifications can offer Join, Decline, and Ignore where the notification service supports actions. Screen sharing, Windows game-mode detection, and some system integrations remain unverified or unavailable on Linux. Use **Quiet mode** to turn off message pop-ups manually. The Windows installer continues to use the native Windows build.
+
+#### Experimental Instagram sign-in probe
+
+Linux developers can test the separate WebKitGTK session without enabling live mode in the desktop app. Install Python 3 with PyGObject and the GTK 4 and WebKitGTK 6.0 introspection packages, then run:
+
+```sh
+cargo run --locked -p net --features webkit-probe --example webkit_feed_probe
+```
+
+Sign in only in the Instagram window. The probe requests the home feed and prints a post count, not the response body. To check session persistence after it exits, repeat the command with `-- --check-only`. This will not open a login window. With the app closed, `-- --check-discovery` checks people search, the public `@instagram` profile and its posts, and a public post's comments. `-- --check-library`, `-- --check-inbox`, and `-- --check-browse` verify the live read endpoints and print only counts. `-- --check-bookmark` is a live write test: it checks the saved list before testing a private bookmark on a public post, then removes and verifies removal of that bookmark. The dedicated profile is under `${XDG_DATA_HOME:-$HOME/.local/share}/taqueria/webkit-probe`; it does not reuse your regular browser's cookies. See the [disclaimer](#disclaimer) before signing in.
+
+### from source (Windows)
 
 #### what u need
 

@@ -3,8 +3,14 @@
 use std::path::PathBuf;
 
 fn path() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join("Lumen").join(if crate::demo::on() { "settings-demo.json" } else { "settings.json" })
+    #[cfg(windows)]
+    let dir = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("Lumen");
+    #[cfg(target_os = "linux")]
+    let dir = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .expect("set XDG_CONFIG_HOME or HOME to store taqueria settings")
+        .join("taqueria");
+    dir.join(if crate::demo::on() { "settings-demo.json" } else { "settings.json" })
 }
 
 /// Parsed once, then served from memory (render paths read these); every write refreshes it.
@@ -23,6 +29,72 @@ fn write(v: &serde_json::Value) {
     if let Err(e) = saved {
         eprintln!("[settings] couldn't save {}: {e}", p.display());
     }
+}
+
+/// Local presets for the six reaction buttons. These don't change Instagram's settings.
+fn decode_quick_reactions(v: &serde_json::Value) -> [char; 6] {
+    let mut reactions = mock::REACTIONS;
+    if let Some(saved) = v.as_array() {
+        for (slot, value) in reactions.iter_mut().zip(saved) {
+            if let Some(c) = value.as_str().and_then(|s| {
+                let mut chars = s.chars();
+                let c = chars.next()?;
+                (chars.next().is_none() && !c.is_ascii() && !c.is_control()).then_some(c)
+            }) {
+                *slot = c;
+            }
+        }
+    }
+    reactions
+}
+
+pub fn quick_reactions() -> [char; 6] {
+    decode_quick_reactions(&read()["quick_reactions"])
+}
+
+pub fn set_quick_reaction(slot: usize, emoji: char) {
+    let mut settings = read();
+    let mut reactions = decode_quick_reactions(&settings["quick_reactions"]);
+    let Some(current) = reactions.get_mut(slot) else { return };
+    *current = emoji;
+    settings["quick_reactions"] = serde_json::json!(reactions.map(|c| c.to_string()));
+    write(&settings);
+}
+
+#[test]
+fn reaction_slots_preserve_defaults_for_missing_or_invalid_values() {
+    let row = decode_quick_reactions(&serde_json::json!(["🔥", "a", "😀😀", null]));
+    assert_eq!(row[0], '🔥');
+    assert_eq!(row[1..], mock::REACTIONS[1..]);
+}
+
+pub const MESSAGE_PIN_LIMIT: usize = 3;
+
+fn decode_message_pins(value: &serde_json::Value) -> Vec<u64> {
+    value.as_array().into_iter().flatten().filter_map(|id| id.as_u64()).take(MESSAGE_PIN_LIMIT).collect()
+}
+
+pub fn message_pins(thread: u64) -> Vec<u64> {
+    decode_message_pins(&read()["message_pins"][thread.to_string()])
+}
+
+/// Set a local pin. Returns false when the per-chat limit would be exceeded.
+pub fn set_message_pin(thread: u64, message: u64, pin: bool) -> bool {
+    let mut settings = read();
+    let key = thread.to_string();
+    let mut ids = decode_message_pins(&settings["message_pins"][&key]);
+    let present = ids.contains(&message);
+    if present == pin { return true; }
+    if pin && ids.len() >= MESSAGE_PIN_LIMIT { return false; }
+    if pin { ids.insert(0, message); } else { ids.retain(|id| *id != message); }
+    if !settings["message_pins"].is_object() {
+        settings["message_pins"] = serde_json::json!({});
+    }
+    if let Some(pins) = settings["message_pins"].as_object_mut() {
+        if ids.is_empty() { pins.remove(&key); } else { pins.insert(key, serde_json::json!(ids)); }
+    }
+    write(&settings);
+    true
 }
 
 /// The zoom you left Lumen at.
@@ -71,17 +143,49 @@ pub fn save_inbox_w(w: f32) {
     write(&v);
 }
 
+fn decode_sound(v: &serde_json::Value, vol_key: &str, mute_key: &str) -> (f32, bool) {
+    let volume = v[vol_key].as_f64().filter(|x| x.is_finite()).map_or(1.0, |x| (x as f32).clamp(0., 1.));
+    (volume, v[mute_key].as_bool().unwrap_or(false))
+}
+
 /// Video volume and mute you left on, shared by the feed, reels and chats.
 pub fn sound() -> (f32, bool) {
-    let v = read();
-    (v["volume"].as_f64().map_or(1.0, |x| x as f32), v["muted"].as_bool().unwrap_or(false))
+    decode_sound(&read(), "volume", "muted")
 }
 
 pub fn save_sound(volume: f32, muted: bool) {
     let mut v = read();
-    v["volume"] = (volume as f64).into();
+    v["volume"] = (volume.clamp(0., 1.) as f64).into();
     v["muted"] = muted.into();
     write(&v);
+}
+
+/// Story video volume and mute you left on, kept separate from the feed, reels and chats.
+pub fn story_sound() -> (f32, bool) {
+    decode_sound(&read(), "story_volume", "story_muted")
+}
+
+pub fn save_story_sound(volume: f32, muted: bool) {
+    let mut v = read();
+    v["story_volume"] = (volume.clamp(0., 1.) as f64).into();
+    v["story_muted"] = muted.into();
+    write(&v);
+}
+
+#[test]
+fn sound_settings_keep_stories_separate_from_other_videos() {
+    let saved = serde_json::json!({ "volume": 0.25, "muted": true });
+    assert_eq!(decode_sound(&saved, "volume", "muted"), (0.25, true));
+    assert_eq!(decode_sound(&saved, "story_volume", "story_muted"), (1.0, false));
+
+    let both = serde_json::json!({
+        "volume": -0.5,
+        "muted": true,
+        "story_volume": 0.6,
+        "story_muted": false
+    });
+    assert_eq!(decode_sound(&both, "volume", "muted"), (0.0, true));
+    assert_eq!(decode_sound(&both, "story_volume", "story_muted"), (0.6, false));
 }
 
 /// Which interface draws taqueria. Switchable any time; survives updates.
@@ -163,7 +267,7 @@ pub fn set_ptt_key(vk: u32) {
 
 /// Quiet while a fullscreen game runs (default on).
 pub fn game_mode() -> bool {
-    read()["game_mode"].as_bool().unwrap_or(true)
+    read()["game_mode"].as_bool().unwrap_or(cfg!(windows))
 }
 
 /// Lumen starts (hidden in the tray) when you sign in to Windows.
@@ -315,7 +419,16 @@ pub fn forget_account(id: &str) {
 
 /// Restart Lumen signed in as account `id` (a new id: Instagram's sign-in opens for it).
 pub fn switch_to(id: &str) -> std::io::Result<()> {
-    std::process::Command::new(std::env::current_exe()?).args(["--account", id]).spawn().map(drop)
+    let mut command = std::process::Command::new(std::env::current_exe()?);
+    command.args(["--account", id]);
+    #[cfg(target_os = "linux")]
+    if crate::linux_shared_shell() {
+        command.args(["--shared-shell", "--enable-actions"]);
+        if std::env::args().any(|arg| arg == "--experimental-calls") {
+            command.arg("--experimental-calls");
+        }
+    }
+    command.spawn().map(drop)
 }
 
 /// The new interface's theme (mode, base, accent, contrast); default Graphite + Orange, dark.

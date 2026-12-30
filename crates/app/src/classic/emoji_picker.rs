@@ -430,6 +430,44 @@ fn shown(it: &Item, tone: usize) -> &str {
 
 /// A 340 × 360 panel: search, skin tone, group tabs, then the emoji (only rows on screen are
 /// built). State lives as long as the panel keeps being drawn. `on_pick` gets the emoji's text.
+pub(crate) fn quick_reaction_settings(window: &mut Window, cx: &mut App) -> (String, AnyElement, Option<AnyElement>) {
+    let selected = window.use_keyed_state("settings-reaction-slot", cx, |_, _| None::<usize>);
+    let active = *selected.read(cx);
+    let t = theme(cx).clone();
+    let caption = "Select an emoji to replace it".to_owned();
+    let buttons = div().flex().gap_1().children(crate::settings::quick_reactions().into_iter().enumerate().map(|(slot, emoji)| {
+            let selected = selected.clone();
+            div().id(ElementId::NamedInteger("settings-reaction".into(), slot as u64))
+                .aria_label(format!("Quick reaction {}: {emoji}", slot + 1))
+                .size(px(34.)).flex().items_center().justify_center().rounded(radius::MD)
+                .cursor_pointer().when(active == Some(slot), |d| d.bg(t.surface4))
+                .hover(|d| d.bg(t.surface4))
+                .on_click(move |_, _, cx| selected.update(cx, |value, cx| {
+                    *value = (active != Some(slot)).then_some(slot);
+                    cx.notify();
+                }))
+                .child(emoji_image(emoji, 23., cx))
+        })).into_any_element();
+    let drawer = active.map(|slot| {
+        let dismiss = selected.clone();
+        let progress = crate::classic::widgets::enter("settings-reaction-drawer-in", motion::Spring::SNAPPY, window, cx);
+        div().id("settings-reaction-drawer").self_start()
+            .relative().top(px((1. - progress) * 8.)).opacity(progress)
+            .on_mouse_down_out(move |_, _, cx| dismiss.update(cx, |value, cx| {
+                *value = None;
+                cx.notify();
+            }))
+            .child(picker("settings-reaction-emoji", move |emoji, _, cx| {
+                if let Some(c) = emoji.chars().next() {
+                    crate::settings::set_quick_reaction(slot, c);
+                    selected.update(cx, |value, cx| { *value = None; cx.notify(); });
+                    cx.refresh_windows();
+                }
+            }, window, cx)).into_any_element()
+    });
+    (caption, buttons, drawer)
+}
+
 pub fn picker(id: &'static str, on_pick: impl Fn(&str, &mut Window, &mut App) + 'static, window: &mut Window, cx: &mut App) -> gpui_kit::Stateful<gpui_kit::Div> {
     let t = theme(cx).clone();
     let on_pick: Rc<dyn Fn(&str, &mut Window, &mut App)> = Rc::new(on_pick);

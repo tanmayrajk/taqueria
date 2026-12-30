@@ -4468,16 +4468,12 @@ impl MessagesView {
             } else {
                 tile("menu-pin-message", "pin", "Pin", false).into_any_element()
             };
-            let forward_tile = tile("menu-forward", "send-horizontal", "Forward", m.id <= LOCAL_IDS).on_click({
-                let msg = m.clone();
-                cx.listener(move |this, _, _, cx| {
-                    if let Some(p) = this.pane.as_mut() {
-                        p.close_menu();
-                    }
-                    this.forwarding = Some(msg.clone());
-                    cx.notify();
-                })
-            });
+            let reply_tile = tile("menu-reply", "reply", "Reply", true).on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(p) = this.pane.as_mut() {
+                    p.close_menu();
+                }
+                this.begin_reply(ix, menu_reply_name.clone(), window, cx);
+            }));
             let quick_actions = div()
                 .flex()
                 .flex_row()
@@ -4485,7 +4481,7 @@ impl MessagesView {
                 .gap_1()
                 .child(copy_tile)
                 .child(middle_tile)
-                .child(forward_tile);
+                .child(reply_tile);
             let card = div()
                 .id("msg-menu")
                 .mt(px((1. - ma) * 6.))
@@ -4551,12 +4547,16 @@ impl MessagesView {
                         cx.notify();
                     })))
                 })
-                .child(row("menu-reply", "reply", "Reply", t.text).on_click(cx.listener(move |this, _, window, cx| {
-                    if let Some(p) = this.pane.as_mut() {
-                        p.close_menu();
-                    }
-                    this.begin_reply(ix, menu_reply_name.clone(), window, cx);
-                })))
+                .when(m.id <= LOCAL_IDS, |d| {
+                    let msg = m.clone();
+                    d.child(row("menu-forward", "send-horizontal", "Forward", t.text).on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(p) = this.pane.as_mut() {
+                            p.close_menu();
+                        }
+                        this.forwarding = Some(msg.clone());
+                        cx.notify();
+                    })))
+                })
                 .when(mine && can_edit && m.id <= LOCAL_IDS, |d| {
                     let mid = m.id;
                     d.child(row("menu-edit", "square-pen", "Edit", t.text).on_click(cx.listener(move |this, _, window, cx| {

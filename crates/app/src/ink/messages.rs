@@ -298,9 +298,21 @@ impl MessagesView {
         // A face with a story opens the story; without one, the person's profile.
         let has_story = crate::classic::feed::story_of(cx, thread.user).is_some();
         let face = if thread.members.len() <= 1 {
+            let uid = u.id;
             story_face(("inbox-story", id), thread.user, AVATAR, bg, |s, cx| {
                 let av = user_avatar(&u, s, window, cx);
-                if has_story { av.into_any_element() } else { crate::classic::widgets::profile_link(ElementId::NamedInteger("inbox-face".into(), id), u.id, av).into_any_element() }
+                if has_story {
+                    av.into_any_element()
+                } else {
+                    // Left-click opens profile; right-click bubbles up to the row's synchronized chat menu.
+                    div()
+                        .id(ElementId::NamedInteger("inbox-face".into(), id))
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| crate::classic::shell::open_profile(cx, uid))
+                        .child(av)
+                        .into_any_element()
+                }
             }, cx)
         } else {
             group_face(&thread, AVATAR, bg, window, cx)
@@ -359,19 +371,12 @@ impl MessagesView {
                     this.prefetch(id, cx);
                 }
             }))
-            .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &gpui_kit::MouseDownEvent, _, cx| {
-                let (pinned, muted) = (thread.pinned, this.mute.get(&id).copied().unwrap_or(thread.muted));
-                let me = cx.weak_entity();
-                let act = |f: fn(&mut Self, u64, &mut Context<Self>)| {
-                    let me = me.clone();
-                    move |cx: &mut gpui_kit::App| drop(me.update(cx, |this, cx| f(this, id, cx)))
-                };
-                let items = vec![
-                    crate::classic::ctxmenu::item(if pinned { "Unpin" } else { "Pin" }, act(Self::toggle_pin)).icon("pin"),
-                    crate::classic::ctxmenu::item(if muted { "Unmute" } else { "Mute" }, act(Self::toggle_mute)).icon(if muted { "bell" } else { "bell-off" }),
-                    crate::classic::ctxmenu::item("Delete", act(Self::delete_chat)).icon("trash-2").danger(),
-                ];
-                crate::classic::shell::context_menu(cx, e.position, items);
+            .on_mouse_down(MouseButton::Right, cx.listener({
+                let menu_thread = thread.clone();
+                move |this, e: &gpui_kit::MouseDownEvent, _, cx| {
+                    let items = this.chat_menu_items(&menu_thread, cx);
+                    crate::classic::shell::context_menu(cx, e.position, items);
+                }
             }))
             .on_click(cx.listener(move |this, _, window, cx| this.open_thread(id, window, cx)))
             .child(avatar)
@@ -618,12 +623,39 @@ impl MessagesView {
         } else {
             div().child(active.map_or_else(|| format!("@{}", u.username), active_label)).into_any_element()
         };
-        let face = if group { presence(group_face(&thread, 36., i.page, window, cx), 36., active == Some(0), i.page, &t).into_any_element() } else { presence(story_face(("header-story", u.id), u.id, 36., i.page, |s, cx| crate::classic::widgets::profile_link("thread-header-avatar", u.id, user_avatar(&u, s, window, cx)).into_any_element(), cx), 36., active == Some(0), i.page, &t).into_any_element() };
+        let header_uid = u.id;
+        let face = if group {
+            presence(group_face(&thread, 36., i.page, window, cx), 36., active == Some(0), i.page, &t).into_any_element()
+        } else {
+            presence(
+                story_face(
+                    ("header-story", u.id),
+                    u.id,
+                    36.,
+                    i.page,
+                    |s, cx| {
+                        div()
+                            .id("thread-header-avatar")
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, _, cx| crate::classic::shell::open_profile(cx, header_uid))
+                            .child(user_avatar(&u, s, window, cx))
+                            .into_any_element()
+                    },
+                    cx,
+                ),
+                36.,
+                active == Some(0),
+                i.page,
+                &t,
+            )
+            .into_any_element()
+        };
         // A call that started here and hasn't ended (on your phone, say): calling joins it.
         let ongoing = !crate::classic::call::is_active(cx)
             && p.messages.iter().rev().find(|m| matches!(m.body, MessageBody::Call { .. })).is_some_and(|m| matches!(m.body, MessageBody::Call { ended: false, missed: false, .. }) && mock::now() - m.sent_at < 4 * 3600);
         let details_open = self.details_shown(window);
-        let (t1, t2, t3) = (thread.clone(), thread.clone(), thread.id);
+        let (t1, t2, t3_thread, t_hdr) = (thread.clone(), thread.clone(), thread.clone(), thread.clone());
         div()
             .h(px(54.))
             .flex_shrink_0()
@@ -633,26 +665,48 @@ impl MessagesView {
             .gap(px(10.))
             .border_b_1()
             .border_color(i.edge)
-            .child(face)
-            .child({
-                // The name opens their profile (a group's: its details).
-                let names = div().min_w_0().flex().flex_col().child(div().truncate().ink(T::Lg).text_color(i.text).hover(|s| s.underline()).child(thread_name(cx, &thread))).child(div().ink(T::Sm).text_color(i.text2).child(status));
-                let link: AnyElement = if group {
-                    div()
-                        .id("header-names")
-                        .cursor_pointer()
-                        .min_w_0()
-                        .child(names)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.details = Some(!this.details_shown(window));
-                            cx.notify();
-                        }))
-                        .into_any_element()
-                } else {
-                    crate::classic::widgets::profile_link("header-names", u.id, names).into_any_element()
-                };
-                div().flex_1().min_w_0().flex().child(link)
-            })
+            .child(
+                div()
+                    .id("header-profile-area")
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &gpui_kit::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        let t_now = this.pane.as_ref().map(|p| p.thread.clone()).unwrap_or_else(|| t_hdr.clone());
+                        let items = this.chat_menu_items(&t_now, cx);
+                        crate::classic::shell::context_menu(cx, e.position, items);
+                    }))
+                    .child(face)
+                    .child({
+                        // The name opens their profile (a group's: its details).
+                        let names = div().min_w_0().flex().flex_col().child(div().truncate().ink(T::Lg).text_color(i.text).hover(|s| s.underline()).child(thread_name(cx, &thread))).child(div().ink(T::Sm).text_color(i.text2).child(status));
+                        let link: AnyElement = if group {
+                            div()
+                                .id("header-names")
+                                .cursor_pointer()
+                                .min_w_0()
+                                .child(names)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.details = Some(!this.details_shown(window));
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id("header-names")
+                                .cursor_pointer()
+                                .min_w_0()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, _, cx| crate::classic::shell::open_profile(cx, header_uid))
+                                .child(names)
+                                .into_any_element()
+                        };
+                        div().flex_1().min_w_0().flex().child(link)
+                    }),
+            )
             .child(IconButton::new("chat-search", "search").size(32.).selected(self.search.is_some()).tooltip("Search in chat").on_click(cx.listener(|this, _, window, cx| {
                 this.open_search(window, cx);
             })))
@@ -663,17 +717,8 @@ impl MessagesView {
                 cx.notify();
             })))
             .child(IconButton::new("chat-more", "ellipsis").size(32.).tooltip("More").on_click(cx.listener(move |this, e: &gpui_kit::ClickEvent, _, cx| {
-                let (pinned, muted) = this.pane.as_ref().map_or((false, false), |p| (p.thread.pinned, this.mute.get(&t3).copied().unwrap_or(p.thread.muted)));
-                let me = cx.weak_entity();
-                let act = |f: fn(&mut Self, u64, &mut Context<Self>)| {
-                    let me = me.clone();
-                    move |cx: &mut gpui_kit::App| drop(me.update(cx, |this, cx| f(this, t3, cx)))
-                };
-                let items = vec![
-                    crate::classic::ctxmenu::item(if pinned { "Unpin" } else { "Pin" }, act(Self::toggle_pin)).icon("pin"),
-                    crate::classic::ctxmenu::item(if muted { "Unmute" } else { "Mute" }, act(Self::toggle_mute)).icon(if muted { "bell" } else { "bell-off" }),
-                    crate::classic::ctxmenu::item("Delete", act(Self::delete_chat)).icon("trash-2").danger(),
-                ];
+                let t_now = this.pane.as_ref().map(|p| p.thread.clone()).unwrap_or_else(|| t3_thread.clone());
+                let items = this.chat_menu_items(&t_now, cx);
                 crate::classic::shell::context_menu(cx, e.position(), items);
             })))
             .into_any_element()

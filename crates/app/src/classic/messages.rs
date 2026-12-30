@@ -4631,80 +4631,110 @@ impl MessagesView {
         let reacted = !m.reactions.is_empty();
         let quick_emoji = crate::classic::settings::double_click_reaction();
         let already_quick = m.reactors.iter().zip(&m.reactions).any(|(u, e)| *u == 0 && *e == quick_emoji);
-        let hover_heart = (hover_long
-            && !menu_open
+        let can_hover_heart = !menu_open
             && !any_picker_open
             && !reactors_open
             && !sending
             && !failed
             && m.id <= LOCAL_IDS
-            && !(mine && reacted))
-            .then(|| {
-                let badge_size = 19. + 5. * hp;
-                let mark = if quick_emoji == '❤' {
-                    ui::icon(if already_quick { "heart-fill" } else { "heart" }, 10. + 3. * hp, t.heart).into_any_element()
-                } else {
-                    emoji_image(quick_emoji, 11. + 3. * hp, cx).into_any_element()
-                };
-                let badge = div()
-                    .id("hover-heart")
-                    .cursor_pointer()
-                    .size(px(24.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .opacity(hp)
-                    .on_hover(cx.listener(move |this, h: &bool, _, cx| {
-                        let Some(p) = this.pane.as_mut() else { return };
-                        p.hover_heart_on = *h;
-                        if *h && p.hover_heart_row == Some(row_ix) {
-                            p.hover_task = None;
-                            p.hover_heart_p.animate_to(1.0);
-                            cx.notify();
-                        } else if !*h && p.hover_heart_row == Some(row_ix) && !(p.hovered == Some(row_ix) && p.hover_active) {
-                            let tid = p.thread.id;
-                            p.hover_task = Some(cx.spawn(async move |this, cx| {
-                                cx.background_executor().timer(Duration::from_millis(120)).await;
-                                let _ = this.update(cx, |v, cx| {
-                                    if let Some(p) = v.pane.as_mut()
-                                        && p.thread.id == tid
-                                        && p.hover_heart_row == Some(row_ix)
-                                        && !p.hover_heart_on
-                                        && !(p.hovered == Some(row_ix) && p.hover_active)
-                                    {
-                                        p.hover_heart_p.animate_to(0.0);
-                                        cx.notify();
-                                    }
-                                });
-                            }));
-                        }
-                    }))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.react(ix, quick_emoji, cx);
-                    }))
-                    .child(
-                        div()
-                            .size(px(badge_size))
-                            .rounded(radius::FULL)
-                            .bg(t.surface3)
-                            .border_1()
-                            .border_color(if already_quick && quick_emoji != '❤' { t.accent } else { t.border_subtle })
-                            .shadow(t.e2())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(t.surface4))
-                            .child(mark),
-                    );
-                div()
+            && !(mine && reacted);
+        let hover_heart = can_hover_heart.then(|| {
+            if !hover_long {
+                // Invisible hot-zone on the bottom-right corner: moving straight there pops the
+                // quick-react badge immediately without waiting for the 670 ms row hover timer.
+                return div()
+                    .id("hover-heart-zone")
                     .absolute()
                     .right(px(-8.))
                     .bottom(px(-6.))
-                    .size(px(24.))
-                    .child(gpui_kit::deferred(gpui_kit::anchored().anchor(gpui_kit::Anchor::TopLeft).child(badge)).with_priority(1))
-            });
+                    .size(px(30.))
+                    .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                        if !*h {
+                            return;
+                        }
+                        let Some(p) = this.pane.as_mut() else { return };
+                        if p.hovered != Some(row_ix) {
+                            p.hovered = Some(row_ix);
+                            p.hover_heart_on = false;
+                            p.bar.snap(0.0);
+                        }
+                        p.hover_active = true;
+                        p.hover_task = None;
+                        p.bar.animate_to(1.0);
+                        if p.hover_heart_row != Some(row_ix) {
+                            p.hover_heart_row = Some(row_ix);
+                            p.hover_heart_p.snap(0.0);
+                        }
+                        p.hover_heart_p.animate_to(1.0);
+                        cx.notify();
+                    }));
+            }
+            let badge_size = 19. + 5. * hp;
+            let mark = if quick_emoji == '❤' {
+                ui::icon(if already_quick { "heart-fill" } else { "heart" }, 10. + 3. * hp, t.heart).into_any_element()
+            } else {
+                emoji_image(quick_emoji, 11. + 3. * hp, cx).into_any_element()
+            };
+            let badge = div()
+                .id("hover-heart")
+                .cursor_pointer()
+                .size(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .opacity(hp)
+                .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                    let Some(p) = this.pane.as_mut() else { return };
+                    p.hover_heart_on = *h;
+                    if *h && p.hover_heart_row == Some(row_ix) {
+                        p.hover_task = None;
+                        p.hover_heart_p.animate_to(1.0);
+                        cx.notify();
+                    } else if !*h && p.hover_heart_row == Some(row_ix) && !(p.hovered == Some(row_ix) && p.hover_active) {
+                        let tid = p.thread.id;
+                        p.hover_task = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(Duration::from_millis(120)).await;
+                            let _ = this.update(cx, |v, cx| {
+                                if let Some(p) = v.pane.as_mut()
+                                    && p.thread.id == tid
+                                    && p.hover_heart_row == Some(row_ix)
+                                    && !p.hover_heart_on
+                                    && !(p.hovered == Some(row_ix) && p.hover_active)
+                                {
+                                    p.hover_heart_p.animate_to(0.0);
+                                    cx.notify();
+                                }
+                            });
+                        }));
+                    }
+                }))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.react(ix, quick_emoji, cx);
+                }))
+                .child(
+                    div()
+                        .size(px(badge_size))
+                        .rounded(radius::FULL)
+                        .bg(t.surface3)
+                        .border_1()
+                        .border_color(if already_quick && quick_emoji != '❤' { t.accent } else { t.border_subtle })
+                        .shadow(t.e2())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(t.surface4))
+                        .child(mark),
+                );
+            div()
+                .id("hover-heart-anchor")
+                .absolute()
+                .right(px(-8.))
+                .bottom(px(-6.))
+                .size(px(24.))
+                .child(gpui_kit::deferred(gpui_kit::anchored().anchor(gpui_kit::Anchor::TopLeft).child(badge)).with_priority(1))
+        });
 
         div()
             .id(ElementId::Integer(m.id))

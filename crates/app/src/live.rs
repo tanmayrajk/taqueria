@@ -448,9 +448,6 @@ impl InstagramDataSource {
     fn feed_page(&self, cursor: Option<&str>) -> Result<Vec<Post>, String> {
         let raw = self.client.feed_raw(cursor)?;
         let page = api::parse_feed(&raw);
-        if cursor.is_none() && !page.items.is_empty() {
-            save_cache("feed", &raw);
-        }
         self.reg.lock().unwrap().feed_cursor = page.next_cursor.clone();
         let posts: Vec<Post> = page.items.iter().filter_map(|p| self.post(p)).collect();
         let mut reg = self.reg.lock().unwrap();
@@ -708,14 +705,6 @@ impl DataSource for InstagramDataSource {
             eprintln!("[live] feed: {e}");
             Vec::new()
         })
-    }
-
-    fn cached_feed(&self) -> Vec<Post> {
-        let Some(path) = cache_path(&crate::settings::account(), "feed") else { return Vec::new() };
-        let recent = std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
-            .and_then(|at| at.elapsed().ok()).is_some_and(|age| age < std::time::Duration::from_secs(5 * 60));
-        if !recent { return Vec::new(); }
-        load_cache("feed").map(|raw| calm(api::parse_feed(&raw).items.iter().filter_map(|post| self.post(post)).collect())).unwrap_or_default()
     }
 
     fn cached_threads(&self) -> Vec<Thread> {
@@ -1364,8 +1353,7 @@ mod tests {
     }
 }
 
-/// `<cache>\<account>-<what>.json`: the last first page of the feed / inbox, so they show
-/// instantly at launch. Per account, removed when you log out of it.
+/// `<cache>/<account>-<what>.json`: the inbox preview, removed on logout.
 fn cache_path(account: &str, what: &str) -> Option<std::path::PathBuf> {
     Some(crate::settings::cache_dir().join(format!("{account}-{what}.json")))
 }
@@ -1384,7 +1372,7 @@ fn load_cache(what: &str) -> Option<serde_json::Value> {
     serde_json::from_slice(&std::fs::read(cache_path(&crate::settings::account(), what)?).ok()?).ok()
 }
 
-/// Forget an account's cached feed and inbox (logging out).
+/// Forget an account's cached inbox and any legacy feed preview (logging out).
 pub fn drop_cache(account: &str) {
     for what in ["feed", "inbox"] {
         if let Some(p) = cache_path(account, what) {

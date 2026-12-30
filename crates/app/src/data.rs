@@ -31,8 +31,6 @@ pub trait DataSource: Send + Sync + 'static {
     }
     fn feed(&self) -> Vec<Post>;
     /// The first inbox page as saved at the last launch.
-    fn cached_feed(&self) -> Vec<Post> { Vec::new() }
-
     fn cached_threads(&self) -> Vec<Thread> {
         Vec::new()
     }

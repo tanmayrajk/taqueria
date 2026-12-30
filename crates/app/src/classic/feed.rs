@@ -162,12 +162,10 @@ pub struct FeedView {
     tray_x: Option<Animated<f32>>,
     /// Instagram's "Suggested for you".
     suggested: Vec<crate::classic::data::Suggestion>,
-    /// Skeleton → feed crossfade.
+    /// Fade in the first batch of posts without fading the tray again.
     appear: Animated<f32>,
     /// Next-page request in flight (one at a time).
     paging: Option<Task<()>>,
-    /// Don't page the cached preview until the server supplies a fresh cursor.
-    waiting_first_page: bool,
     /// `feed_more` came back empty: no footer row, no more requests.
     exhausted: bool,
     /// Likes list or "…" menu over the feed.
@@ -202,30 +200,11 @@ impl FeedView {
                 let data = data.clone();
                 async move { data.suggested(5) }
             });
-            let cached = cx.background_spawn(async move { data.cached_feed() }).await;
-            if !cached.is_empty() {
-                let _ = this.update(cx, |v, cx| {
-                    crate::classic::data::refresh_users(cx);
-                    v.list.reset(cached.len() + 2);
-                    v.measured.set(0);
-                    v.posts = cached;
-                    v.loaded = true;
-                    v.appear.animate_to(1.0);
-                    cx.notify();
-                });
-            }
             let posts = posts.await;
             this.update(cx, |v, cx| {
-                v.waiting_first_page = false;
-                if posts.is_empty() && v.loaded {
-                    v.exhausted = true;
-                    v.list.splice(v.posts.len() + 1..v.posts.len() + 2, 0);
-                    cx.notify();
-                    return;
-                }
                 crate::classic::data::refresh_users(cx);
-                // Tray, posts, then the loading row for the next page.
-                v.list.reset(posts.len() + 2);
+                // Keep the tray; replace the startup scaffold with posts and a paging footer.
+                v.list.splice(1..2, posts.len() + 1);
                 v.measured.set(0);
                 v.posts = posts;
                 v.loaded = true;
@@ -240,9 +219,7 @@ impl FeedView {
                 cx.set_global(StoryTray(v.stories.clone()));
                 v.stories_loaded = true;
                 // The tray row changes height (placeholder to tray, or to the thin gap when empty).
-                if v.loaded {
-                    v.list.splice(0..1, 1);
-                }
+                v.list.splice(0..1, 1);
                 cx.notify();
             })
             .ok();
@@ -268,7 +245,8 @@ impl FeedView {
             cur_at: None,
             nav: None,
             top_btn: Animated::new(0.0, Spring::SNAPPY),
-            list: ListState::new(0, ListAlignment::Top, px(800.)),
+            // Story tray and a full-size post scaffold until the first page arrives.
+            list: ListState::new(2, ListAlignment::Top, px(800.)),
             measured: Default::default(),
             fx: HashMap::new(),
             expanded: HashSet::new(),
@@ -279,7 +257,6 @@ impl FeedView {
             suggested: Vec::new(),
             appear: Animated::fade(0.0, Spring::QUICK),
             paging: None,
-            waiting_first_page: true,
             exhausted: false,
             sheet: None,
             focus: cx.focus_handle(),
@@ -369,7 +346,7 @@ impl FeedView {
     /// bar until the new ones are ready, then swap in at the top.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.scroll_top(cx);
-        if self.waiting_first_page || self.refreshing.is_some() || !self.loaded {
+        if self.refreshing.is_some() || !self.loaded {
             return;
         }
         self.refresh_t0 = std::time::Instant::now();
@@ -411,7 +388,7 @@ impl FeedView {
 
     /// Fetch the next page on a worker and append it; an empty page ends paging.
     fn load_more(&mut self, cx: &mut Context<Self>) {
-        if self.waiting_first_page || !self.loaded || self.exhausted || self.paging.is_some() {
+        if !self.loaded || self.exhausted || self.paging.is_some() {
             return;
         }
         let data = cx.global::<Data>().0.clone();
@@ -525,16 +502,17 @@ impl FeedView {
                 };
                 ui::ink::feel::reveal("feed-tray-reveal", tray_key, tray_el, window, cx).into_any_element()
             }
+            _ if !self.loaded => feed_skeleton_row(column(), window, cx).into_any_element(),
             _ if ix > self.posts.len() => {
                 self.load_more(cx);
-                feed_skeleton_row(window, cx).into_any_element()
+                feed_skeleton_row(120., window, cx).into_any_element()
             }
             _ => {
                 // Ask for the next page a few posts before the end.
                 if ix + 3 > self.posts.len() {
                     self.load_more(cx);
                 }
-                self.post(ix - 1, window, cx)
+                div().opacity(self.appear.value().clamp(0., 1.)).child(self.post(ix - 1, window, cx)).into_any_element()
             }
         };
         // 502 = the tray's width; posts center inside it, so the column and tray stay aligned.
@@ -982,19 +960,6 @@ impl Render for FeedView {
         if self.sheet.as_ref().is_some_and(|s| s.read(cx).is_closed()) {
             self.sheet = None;
         }
-        // Skeleton until loaded, then it crossfades into the feed.
-        let a = self.appear.value().clamp(0., 1.);
-        let placeholder = div()
-            .absolute()
-            .inset_0()
-            .pt(px(24.))
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_4()
-            .opacity(1. - a)
-            .child(div().flex().flex_row().gap_3().children((0..5).map(|_| skeleton(cx).size(px(story_ring())).rounded(radius::FULL))))
-            .child(skeleton(cx).w(px(column())).h(px(column())).rounded(radius::LG));
         let content_w = crate::classic::shell::content_w(window);
         // Only maximized/fullscreen windows show the rail (a plain resize re-renders, so this tracks maximize/restore).
         self.wide = (window.is_maximized() || window.is_fullscreen()) && content_w >= rail_min_w();
@@ -1016,25 +981,22 @@ impl Render for FeedView {
                 Some(s) if !s.read(cx).is_closed() => s.update(cx, |s, cx| s.close(cx)),
                 _ => cx.propagate(),
             }))
-            .when(self.loaded, |d| {
-                d.child(
-                    div()
-                        .size_full()
-                        .flex()
-                        .flex_row()
-                        .opacity(a)
-                        .child(
-                            div()
-                                .relative()
-                                .flex_1()
-                                .h_full()
-                                .child(list(self.list.clone(), cx.processor(|this, ix, window, cx| this.render_item(ix, window, cx))).size_full())
-                                // Overlay scrollbar: shows while scrolling, then fades.
-                                .child(gpui_kit::base::Scrollbar::vertical(&FeedScroll { list: self.list.clone(), measured: self.measured.clone() })),
-                        )
-                        .when(wide && !crate::classic::settings::calm_feed(), |d| d.child(self.rail(rail_x, window, cx))),
-                )
-            })
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_row()
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .h_full()
+                            .child(list(self.list.clone(), cx.processor(|this, ix, window, cx| this.render_item(ix, window, cx))).size_full())
+                            // Overlay scrollbar: shows while scrolling, then fades.
+                            .when(self.loaded, |d| d.child(gpui_kit::base::Scrollbar::vertical(&FeedScroll { list: self.list.clone(), measured: self.measured.clone() }))),
+                    )
+                    .when(self.loaded && wide && !crate::classic::settings::calm_feed(), |d| d.child(self.rail(rail_x, window, cx))),
+            )
             .when(load_p > 0.01, |d| {
                 d.child(
                     div().absolute().top_0().left(px(col_mid - column() / 2.)).w(px(column())).h(px(2.)).overflow_hidden().opacity(load_p).child(
@@ -1064,7 +1026,6 @@ impl Render for FeedView {
                         .child(ui::icon("chevron-down", 20., t.text).with_transformation(Transformation::rotate(radians(std::f32::consts::PI)))),
                 )
             })
-            .when(a < 0.999, |d| d.child(placeholder))
             .when_some(self.sheet.clone(), |d, s| d.child(s))
     }
 }
@@ -1091,8 +1052,8 @@ fn tray_skeleton(window: &mut Window, cx: &mut App) -> impl IntoElement {
         }))
 }
 
-/// Loading row under the last post while the next page is fetched.
-fn feed_skeleton_row(window: &mut Window, cx: &mut App) -> impl IntoElement {
+/// Full-size startup scaffold or compact paging footer.
+fn feed_skeleton_row(media_height: f32, window: &mut Window, cx: &mut App) -> impl IntoElement {
     let ink = ui::ink::theme::hosting();
     let av = if ink {
         ui::ink::skeleton("feed-skel-av", window, cx).size(px(32.)).rounded(radius::FULL).into_any_element()
@@ -1110,9 +1071,9 @@ fn feed_skeleton_row(window: &mut Window, cx: &mut App) -> impl IntoElement {
         skeleton(cx).w(px(90.)).h(px(10.)).into_any_element()
     };
     let block = if ink {
-        ui::ink::skeleton("feed-skel-block", window, cx).w(px(column())).h(px(120.)).rounded(radius::SM).into_any_element()
+        ui::ink::skeleton("feed-skel-block", window, cx).w(px(column())).h(px(media_height)).rounded(radius::SM).into_any_element()
     } else {
-        skeleton(cx).w(px(column())).h(px(120.)).rounded(radius::SM).into_any_element()
+        skeleton(cx).w(px(column())).h(px(media_height)).rounded(radius::SM).into_any_element()
     };
     div()
         .w(px(column()))

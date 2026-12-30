@@ -219,14 +219,23 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
             }
             content.push(group("Interactions"));
             let mut gesture_rows = vec![row(
-                "Double-click to like",
-                "Double-click a message to react with a heart.",
+                "Double-click to react",
+                "Double-click a message to react with your chosen emoji.",
                 switch("set-dbl-like", dbl_like, |on, _, cx| {
                     crate::classic::settings::set("double_click_like", on);
                     cx.refresh_windows();
                 }, window, cx),
             )];
+            let mut dbl_drawer = None;
             if dbl_like {
+                let (dc_caption, dc_controls, drawer) = crate::classic::emoji_picker::double_click_reaction_settings(window, cx);
+                dbl_drawer = drawer;
+                gesture_rows.push(
+                    div()
+                        .pl(px(20.))
+                        .child(row("Double-click reaction", dc_caption, dc_controls))
+                        .into_any_element(),
+                );
                 gesture_rows.push(
                     div()
                         .pl(px(20.))
@@ -250,6 +259,9 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
                 }, window, cx),
             ));
             content.push(card(gesture_rows));
+            if let Some(drawer) = dbl_drawer {
+                content.push(div().w_full().flex().justify_end().pt(px(8.)).child(drawer).into_any_element());
+            }
             content
         }
         Section::Voice => {

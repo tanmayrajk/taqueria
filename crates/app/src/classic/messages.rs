@@ -467,18 +467,18 @@ const HOVER_HEART_DELAY: Duration = Duration::from_millis(670);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DoubleClickAction {
     None,
-    AddHeart,
+    Add(char),
     Remove(char),
 }
 
-fn double_click_action(existing: Option<char>, allow_like: bool, allow_unlike: bool) -> DoubleClickAction {
+fn double_click_action(existing: Option<char>, allow_like: bool, allow_unlike: bool, reaction: char) -> DoubleClickAction {
     if !allow_like {
         return DoubleClickAction::None;
     }
     match existing {
         Some(emoji) if allow_unlike => DoubleClickAction::Remove(emoji),
         Some(_) => DoubleClickAction::None,
-        None => DoubleClickAction::AddHeart,
+        None => DoubleClickAction::Add(reaction),
     }
 }
 
@@ -3374,7 +3374,8 @@ impl MessagesView {
         );
     }
 
-    /// Double-click a bubble: ❤ or remove your reaction depending on message gesture settings.
+    /// Double-click a bubble: reacts with the configured double-click emoji (defaults to the
+    /// first reaction toolbar slot) or removes your reaction depending on message gesture settings.
     pub(crate) fn double_click_heart(&mut self, ix: usize, cx: &mut Context<Self>) {
         let existing = self.pane.as_ref().and_then(|p| p.messages.get(ix)).and_then(|m| {
             let pos = m.reactors.iter().position(|u| *u == 0)?;
@@ -3384,10 +3385,10 @@ impl MessagesView {
             existing,
             crate::classic::settings::double_click_like(),
             crate::classic::settings::double_click_unlike(),
+            crate::classic::settings::double_click_reaction(),
         ) {
             DoubleClickAction::None => {}
-            DoubleClickAction::AddHeart => self.react(ix, '❤', cx),
-            DoubleClickAction::Remove(emoji) => self.react(ix, emoji, cx),
+            DoubleClickAction::Add(emoji) | DoubleClickAction::Remove(emoji) => self.react(ix, emoji, cx),
         }
     }
 
@@ -6423,13 +6424,13 @@ mod tests {
 
     #[test]
     fn double_click_action_respects_like_and_unlike_settings() {
-        assert_eq!(double_click_action(None, false, true), DoubleClickAction::None);
-        assert_eq!(double_click_action(Some('❤'), false, true), DoubleClickAction::None);
-        assert_eq!(double_click_action(None, true, false), DoubleClickAction::AddHeart);
-        assert_eq!(double_click_action(Some('❤'), true, false), DoubleClickAction::None);
-        assert_eq!(double_click_action(Some('😂'), true, false), DoubleClickAction::None);
-        assert_eq!(double_click_action(Some('❤'), true, true), DoubleClickAction::Remove('❤'));
-        assert_eq!(double_click_action(Some('😂'), true, true), DoubleClickAction::Remove('😂'));
+        assert_eq!(double_click_action(None, false, true, '🔥'), DoubleClickAction::None);
+        assert_eq!(double_click_action(Some('🔥'), false, true, '🔥'), DoubleClickAction::None);
+        assert_eq!(double_click_action(None, true, false, '🔥'), DoubleClickAction::Add('🔥'));
+        assert_eq!(double_click_action(Some('❤'), true, false, '🔥'), DoubleClickAction::None);
+        assert_eq!(double_click_action(Some('😂'), true, false, '🔥'), DoubleClickAction::None);
+        assert_eq!(double_click_action(Some('❤'), true, true, '🔥'), DoubleClickAction::Remove('❤'));
+        assert_eq!(double_click_action(Some('😂'), true, true, '🔥'), DoubleClickAction::Remove('😂'));
     }
 
     #[test]

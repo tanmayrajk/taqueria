@@ -31,21 +31,52 @@ fn write(v: &serde_json::Value) {
     }
 }
 
+fn decode_emoji_char(v: &serde_json::Value) -> Option<char> {
+    v.as_str().and_then(|s| {
+        let mut chars = s.chars();
+        let c = chars.next()?;
+        (chars.next().is_none() && !c.is_ascii() && !c.is_control()).then_some(c)
+    })
+}
+
 /// Local presets for the six reaction buttons. These don't change Instagram's settings.
 fn decode_quick_reactions(v: &serde_json::Value) -> [char; 6] {
     let mut reactions = mock::REACTIONS;
     if let Some(saved) = v.as_array() {
         for (slot, value) in reactions.iter_mut().zip(saved) {
-            if let Some(c) = value.as_str().and_then(|s| {
-                let mut chars = s.chars();
-                let c = chars.next()?;
-                (chars.next().is_none() && !c.is_ascii() && !c.is_control()).then_some(c)
-            }) {
+            if let Some(c) = decode_emoji_char(value) {
                 *slot = c;
             }
         }
     }
     reactions
+}
+
+fn decode_double_click_reaction(v: &serde_json::Value) -> char {
+    decode_emoji_char(&v["double_click_reaction"]).unwrap_or_else(|| decode_quick_reactions(&v["quick_reactions"])[0])
+}
+
+/// Custom emoji override for double-clicking a message (`None` = follows `quick_reactions()[0]`).
+pub fn custom_double_click_reaction() -> Option<char> {
+    decode_emoji_char(&read()["double_click_reaction"])
+}
+
+/// Emoji applied when double-clicking a message bubble.
+pub fn double_click_reaction() -> char {
+    decode_double_click_reaction(&read())
+}
+
+pub fn set_double_click_reaction(emoji: Option<char>) {
+    let mut settings = read();
+    match emoji {
+        Some(c) => settings["double_click_reaction"] = c.to_string().into(),
+        None => {
+            if let Some(obj) = settings.as_object_mut() {
+                obj.remove("double_click_reaction");
+            }
+        }
+    }
+    write(&settings);
 }
 
 pub fn quick_reactions() -> [char; 6] {
@@ -255,6 +286,21 @@ pub fn double_click_unlike() -> bool {
 /// Middle-clicking a message bubble enters reply mode (default on).
 pub fn middle_click_reply() -> bool {
     decode_bool(&read(), "middle_click_reply", true)
+}
+
+#[test]
+fn double_click_reaction_falls_back_to_first_toolbar_emoji() {
+    let default = serde_json::json!({});
+    assert_eq!(decode_double_click_reaction(&default), mock::REACTIONS[0]);
+
+    let toolbar = serde_json::json!({ "quick_reactions": ["🔥", "😂"] });
+    assert_eq!(decode_double_click_reaction(&toolbar), '🔥');
+
+    let custom = serde_json::json!({ "quick_reactions": ["🔥", "😂"], "double_click_reaction": "👍" });
+    assert_eq!(decode_double_click_reaction(&custom), '👍');
+
+    let invalid = serde_json::json!({ "quick_reactions": ["🔥", "😂"], "double_click_reaction": "abc" });
+    assert_eq!(decode_double_click_reaction(&invalid), '🔥');
 }
 
 #[test]

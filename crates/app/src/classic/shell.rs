@@ -2157,14 +2157,23 @@ impl AppView {
             })
             .child({
                 let on = crate::classic::settings::double_click_like();
-                row("set-dbl-like", "Double-click to like", if on { "On: double-click a message to react with a heart" } else { "Off: double-clicking only selects text" }).on_click(cx.listener(move |_, _, _, cx| {
+                row("set-dbl-like", "Double-click to react", if on { "On: double-click a message to react with your chosen emoji" } else { "Off: double-clicking only selects text" }).on_click(cx.listener(move |_, _, _, cx| {
                     crate::classic::settings::set("double_click_like", !on);
                     cx.notify();
                 }))
             })
             .when(crate::classic::settings::double_click_like(), |d| {
+                let (dc_caption, dc_controls, dc_drawer) = crate::classic::emoji_picker::double_click_reaction_settings(window, cx);
                 let on = crate::classic::settings::double_click_unlike();
                 d.child(div().pl(px(16.)).child(
+                    div().w(px(row_w - 16.)).p_3().rounded(radius::LG).bg(t.surface2).flex().items_center().justify_between().gap_2()
+                        .child(div().flex().flex_col().gap_1()
+                            .child(div().type_style(Type::BodyStrong).text_color(t.text).child("Double-click reaction"))
+                            .child(div().type_style(Type::Callout).text_color(t.text_secondary).child(dc_caption)))
+                        .child(dc_controls),
+                ))
+                .children(dc_drawer)
+                .child(div().pl(px(16.)).child(
                     row("set-dbl-unlike", "Double-click to unlike", if on { "On: double-clicking again removes your reaction" } else { "Off: double-clicking keeps your reaction" })
                         .w(px(row_w - 16.))
                         .on_click(cx.listener(move |_, _, _, cx| {

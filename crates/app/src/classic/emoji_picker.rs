@@ -593,6 +593,105 @@ pub(crate) fn quick_reaction_settings(window: &mut Window, cx: &mut App) -> (Str
     (caption, buttons, drawer)
 }
 
+/// Settings control for the emoji used when double-clicking a message bubble.
+/// Defaults to `quick_reactions()[0]` until overridden.
+pub(crate) fn double_click_reaction_settings(window: &mut Window, cx: &mut App) -> (String, AnyElement, Option<AnyElement>) {
+    let open = window.use_keyed_state("settings-dbl-reaction-open", cx, |_, _| false);
+    let is_open = *open.read(cx);
+    let custom = crate::settings::custom_double_click_reaction();
+    let active = crate::settings::double_click_reaction();
+    let t = theme(cx).clone();
+    let caption = if custom.is_some() {
+        "Custom emoji for double-clicking messages".to_owned()
+    } else {
+        "Follows the first emoji in your reaction toolbar".to_owned()
+    };
+    let toggle = open.clone();
+    let reset = open.clone();
+    let controls = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .when(custom.is_some(), |d| {
+            d.child(
+                div()
+                    .id("settings-dbl-reaction-reset")
+                    .px_2()
+                    .py_1()
+                    .rounded(radius::MD)
+                    .cursor_pointer()
+                    .type_style(Type::Caption)
+                    .text_color(t.text_secondary)
+                    .hover(|d| d.bg(t.surface4).text_color(t.text))
+                    .on_click(move |_, _, cx| {
+                        crate::settings::set_double_click_reaction(None);
+                        reset.update(cx, |v, cx| {
+                            *v = false;
+                            cx.notify();
+                        });
+                        cx.refresh_windows();
+                    })
+                    .child("Use first"),
+            )
+        })
+        .child(
+            div()
+                .id("settings-dbl-reaction")
+                .aria_label(format!("Double-click reaction: {active}"))
+                .size(px(34.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(radius::MD)
+                .cursor_pointer()
+                .when(is_open, |d| d.bg(t.surface4))
+                .hover(|d| d.bg(t.surface4))
+                .on_click(move |_, _, cx| {
+                    toggle.update(cx, |v, cx| {
+                        *v = !*v;
+                        cx.notify();
+                    })
+                })
+                .child(emoji_image(active, 23., cx)),
+        )
+        .into_any_element();
+    let drawer = is_open.then(|| {
+        let dismiss = open.clone();
+        let progress = crate::classic::widgets::enter("settings-dbl-reaction-drawer-in", motion::Spring::SNAPPY, window, cx);
+        div()
+            .id("settings-dbl-reaction-drawer")
+            .self_start()
+            .relative()
+            .top(px((1. - progress) * 8.))
+            .opacity(progress)
+            .on_mouse_down_out(move |_, _, cx| {
+                dismiss.update(cx, |v, cx| {
+                    *v = false;
+                    cx.notify();
+                })
+            })
+            .child(
+                picker(
+                    "settings-dbl-reaction-emoji",
+                    move |emoji, _, cx| {
+                        if let Some(c) = emoji.chars().next() {
+                            crate::settings::set_double_click_reaction(Some(c));
+                            open.update(cx, |v, cx| {
+                                *v = false;
+                                cx.notify();
+                            });
+                            cx.refresh_windows();
+                        }
+                    },
+                    window,
+                    cx,
+                ),
+            )
+            .into_any_element()
+    });
+    (caption, controls, drawer)
+}
+
 pub fn picker(id: &'static str, on_pick: impl Fn(&str, &mut Window, &mut App) + 'static, window: &mut Window, cx: &mut App) -> gpui_kit::Stateful<gpui_kit::Div> {
     let t = theme(cx).clone();
     let on_pick: Rc<dyn Fn(&str, &mut Window, &mut App)> = Rc::new(on_pick);

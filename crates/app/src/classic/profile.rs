@@ -144,7 +144,7 @@ pub(crate) fn grid_dims(avail: f32, classic_cols: usize, classic_max: f32) -> (u
     (classic_cols, tile_w, (tile_w * 4. / 3.).floor(), grid_w)
 }
 
-fn grid_gap() -> f32 {
+pub(super) fn grid_gap() -> f32 {
     if ui::ink::theme::hosting() { 4. } else { 1. }
 }
 
@@ -345,7 +345,7 @@ fn post_grid_sel(prefix: &'static str, posts: &[Post], cols: usize, tile_w: f32,
                         let list = list.clone();
                         move |_, _, cx| crate::classic::shell::open_post_in(cx, list.clone(), i)
                     });
-                ui::press_handlers(tile, &press, true)
+                    let tile = ui::press_handlers(tile, &press, true)
                         .active(|s| s.opacity(0.88))
                         .child(photo(ElementId::NamedInteger(format!("{prefix}-photo").into(), post.id), post.image_seed, tile_w, tile_h))
                         .children(if sel == Some(i) { tracker.take() } else { None })
@@ -369,7 +369,15 @@ fn post_grid_sel(prefix: &'static str, posts: &[Post], cols: usize, tile_w: f32,
                                 .text_color(gpui_kit::white())
                                 .when(!post.likes_hidden, |d| d.child(div().flex().flex_row().items_center().gap_2().child(icon("heart-fill", 20., gpui_kit::white())).child(mock::compact_count(post.likes))))
                                 .child(div().flex().flex_row().items_center().gap_2().child(icon("message-circle-fill", 20., gpui_kit::white())).child(mock::compact_count(post.comments))),
-                        )
+                        );
+                    if matches!(prefix, "explore" | "collection" | "saved-grid") {
+                        ui::ink::feel::enter(
+                            ElementId::NamedInteger(format!("{prefix}-tile-in").into(), post.id),
+                            i % cols, tile, window, cx,
+                        ).w(px(tile_w)).h(px(tile_h)).into_any_element()
+                    } else {
+                        tile.into_any_element()
+                    }
                 }))
                 .into_any_element()
 }
@@ -939,9 +947,11 @@ impl RenderOnce for Profile {
             let all: Vec<Post> = p.grid.iter().chain(ui.more.get(&(self.user, 0)).into_iter().flatten()).cloned().collect();
             post_grid_sel("grid", &all, cols, tile_w, tile_h, Some(tab_key), window, cx)
         } else if let Some(posts) = extra.as_ref().filter(|x| !x.is_empty()) {
-            post_grid_sel("tabgrid", posts, cols, tile_w, tile_h, Some(tab_key), window, cx)
-        } else if ((tab == 2 || tab == 3 || saved_tab) && extra.is_none()) || (saved_next && tab_fail.is_none()) {
-            crate::classic::widgets::slow_skeleton("profile-grid-skel", window, cx, |cx| grid_skeleton(cols, tile_w, tile_h, cx))
+            post_grid_sel(if saved_tab { "saved-grid" } else { "tabgrid" }, posts, cols, tile_w, tile_h, Some(tab_key), window, cx)
+        } else if saved_tab && (extra.is_none() || (saved_next && tab_fail.is_none())) {
+            grid_skeleton("saved-skel", cols, tile_w, tile_h, 3, window, cx)
+        } else if matches!(tab, 2 | 3) && extra.is_none() {
+            grid_skeleton("profile-grid-skel", cols, tile_w, tile_h, 3, window, cx)
         } else if let Some(why) = tab_fail.clone().filter(|_| !saved_next) {
             ui::error_state(
                 why,
@@ -1001,7 +1011,9 @@ impl RenderOnce for Profile {
                     .when(saved_next && !saved_loading_more && tab_fail.is_none(), |d| d.child(crate::classic::widgets::next_page_trigger(
                         scroll.clone(), move |_, cx| grid_more(tab_key.0, tab_key.1, cx),
                     )))
-                    .when(saved_loading_more && extra.as_ref().is_some_and(|p| !p.is_empty()), |d| d.child(crate::classic::widgets::paging_indicator(cx)))
+                    .when(saved_loading_more && extra.as_ref().is_some_and(|p| !p.is_empty()), |d| {
+                        d.child(div().mt(px(grid_gap())).child(grid_skeleton("saved-more-skel", cols, tile_w, tile_h, 1, window, cx)))
+                    })
                     .when_some(tab_fail.filter(|_| saved_next), |d, why| d.child(ui::error_state(
                         why, move |_, cx| grid_more(tab_key.0, tab_key.1, cx), cx,
                     )))
@@ -1181,11 +1193,13 @@ fn people_list(window: &mut Window, cx: &mut App) -> gpui_kit::AnyElement {
     deferred(anchored().position(point(px(0.), top)).child(modal)).with_priority(1).into_any_element()
 }
 
-/// Three rows of placeholder tiles, exactly the real grid's columns, tiles and gaps (so nothing
-/// re-flows when the posts land).
-pub(crate) fn grid_skeleton(cols: usize, tile_w: f32, tile_h: f32, cx: &App) -> AnyElement {
+/// Placeholder tiles with the same columns, sizes and gutters as the loaded grid.
+pub(crate) fn grid_skeleton(id: &'static str, cols: usize, tile_w: f32, tile_h: f32, rows: usize, window: &mut Window, cx: &mut App) -> AnyElement {
     let gap = grid_gap();
     let w = cols as f32 * tile_w + (cols - 1) as f32 * gap;
-    let tiles = div().w(px(w)).flex().flex_row().flex_wrap().gap(px(gap)).children((0..cols * 3).map(|_| skeleton(cx).w(px(tile_w)).h(px(tile_h)).rounded(px(0.))));
+    let tiles = div().w(px(w)).flex().flex_row().flex_wrap().gap(px(gap)).children((0..cols * rows).map(|i| {
+        crate::classic::widgets::loading_skeleton(ElementId::NamedInteger(id.into(), i as u64), window, cx)
+            .w(px(tile_w)).h(px(tile_h)).rounded(px(0.))
+    }));
     div().w_full().flex().justify_center().child(tiles).into_any_element()
 }

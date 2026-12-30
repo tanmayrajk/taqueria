@@ -805,6 +805,20 @@ impl AppView {
             .into_any_element()
     }
 
+    /// Placeholders mirror the thumbnail and two lines of a comment row.
+    fn comment_scaffold(id: &'static str, width: f32, rows: usize, window: &mut Window, cx: &mut gpui_kit::App) -> AnyElement {
+        let block = |part, window: &mut Window, cx: &mut gpui_kit::App| {
+            crate::classic::widgets::loading_skeleton(gpui_kit::ElementId::NamedInteger(id.into(), part), window, cx)
+        };
+        div().w(px(width)).flex().flex_col().children((0..rows as u64).map(|row| {
+            div().px(px(12.)).py(px(10.)).flex().items_center().gap(px(12.))
+                .child(block(row * 3, window, cx).size(px(48.)).rounded(radius::MD))
+                .child(div().flex().flex_col().gap_2()
+                    .child(block(row * 3 + 1, window, cx).w(px(if row % 2 == 0 { 164. } else { 128. })).h(px(12.)))
+                    .child(block(row * 3 + 2, window, cx).w(px(96.)).h(px(10.))))
+        })).into_any_element()
+    }
+
     fn collection_screen(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = theme(cx).clone();
         let Some((key, posts)) = self.collection.clone() else { return div().into_any_element() };
@@ -812,19 +826,21 @@ impl AppView {
         let can_page = self.collection_next.is_some() && self.collection_err.is_none();
         let has_posts = posts.as_ref().is_some_and(|p| !p.is_empty());
         let body_loading = !has_posts && (self.collection_loading || can_page);
+        let commented = key == crate::classic::data::CollectionKey::Commented;
         let body = match &posts {
-            _ if body_loading => crate::classic::widgets::slow_skeleton("collection-skel", window, cx, |cx| crate::classic::profile::grid_skeleton(cols, tile_w, tile_h, cx)),
+            _ if body_loading && commented => Self::comment_scaffold("activity-comments-skel", grid_w, 9, window, cx),
+            _ if body_loading => crate::classic::profile::grid_skeleton("collection-skel", cols, tile_w, tile_h, 3, window, cx),
             _ if !has_posts => match self.collection_err.clone() {
                 Some(why) => ui::error_state(why, crate::classic::widgets::retry(cx, |this, cx| this.load_collection(cx)), cx),
                 None => ui::empty_state("bookmark", "No posts here", "", None, cx),
             },
             // Your comments: the post's thumbnail, what you wrote, whose post and when.
-            Some(p) if key == crate::classic::data::CollectionKey::Commented => {
+            Some(p) if commented => {
                 let list = std::sync::Arc::new(p.clone());
                 let rows = p.iter().zip(&self.my_comments).enumerate().map(|(i, (post, (text, ago)))| {
                     let (list, author) = (list.clone(), crate::classic::data::user(cx, post.user).username.to_string());
                     let on = if author.is_empty() { format!("on a post · {ago}") } else { format!("on {author}'s post · {ago}") };
-                    Pressable::new(gpui_kit::ElementId::NamedInteger("my-comment".into(), i as u64))
+                    let row = Pressable::new(gpui_kit::ElementId::NamedInteger("my-comment".into(), i as u64))
                         .radius(radius::MD)
                         .px(px(12.))
                         .py(px(10.))
@@ -842,17 +858,15 @@ impl AppView {
                                 .flex_col()
                                 .child(div().type_style(Type::Body).text_color(t.text).child(ui::emoji_text(text.clone())))
                                 .child(div().type_style(Type::Callout).text_color(t.text_secondary).truncate().child(on)),
-                        )
+                        );
+                    let id = gpui_kit::ElementId::Name(format!("activity-comment-in-{}-{i}", self.collection_generation).into());
+                    ui::ink::feel::enter(id, i % 5, row, window, cx)
                 });
-                crate::classic::widgets::fade_in("collection-comments", div().flex().justify_center().child(div().w(px(grid_w)).flex().flex_col().children(rows.collect::<Vec<_>>())), window, cx)
+                div().w(px(grid_w)).flex().flex_col().children(rows).into_any_element()
             }
-            Some(p) => {
-                let grid = crate::classic::profile::post_grid_cols("collection", p, cols, tile_w, tile_h, window, cx);
-                crate::classic::widgets::fade_in("collection-grid", div().flex().justify_center().child(grid), window, cx)
-            }
+            Some(p) => crate::classic::profile::post_grid_cols("collection", p, cols, tile_w, tile_h, window, cx),
             None => div().into_any_element(),
         };
-        let body = ui::ink::feel::reveal("collection-reveal", if body_loading { 0 } else { 1 }, body, window, cx);
         // Your activity: Likes and Comments, like Instagram's own page.
         let activity = matches!(key, crate::classic::data::CollectionKey::Liked | crate::classic::data::CollectionKey::Commented);
         let tab = |label: &'static str, k: crate::classic::data::CollectionKey| {
@@ -908,7 +922,15 @@ impl AppView {
                     }),
                 ))
             })
-            .when(has_posts && self.collection_loading, |d| d.child(crate::classic::widgets::paging_indicator(cx)))
+            .when(has_posts && self.collection_loading, |d| {
+                if commented {
+                    d.child(Self::comment_scaffold("activity-comments-more-skel", grid_w, 3, window, cx))
+                } else {
+                    d.child(div().mt(px(crate::classic::profile::grid_gap())).child(
+                        crate::classic::profile::grid_skeleton("collection-more-skel", cols, tile_w, tile_h, 1, window, cx),
+                    ))
+                }
+            })
             .when_some(self.collection_err.clone().filter(|_| has_posts), |d, why| d.child(ui::error_state(
                 why, crate::classic::widgets::retry(cx, |this, cx| this.load_collection(cx)), cx,
             )))

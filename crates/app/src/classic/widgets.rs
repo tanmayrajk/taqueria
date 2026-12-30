@@ -69,15 +69,13 @@ pub fn next_page_trigger(scroll: gpui_kit::ScrollHandle, load: impl FnOnce(&mut 
     ).size_0()
 }
 
-pub fn paging_indicator(cx: &App) -> gpui_kit::Div {
-    div().py_4().type_style(Type::Callout).text_color(theme(cx).text_secondary).child("Loading more…")
-}
-
-/// Loaded content fades and rises softly into place on a smooth spring.
-pub fn fade_in(id: &'static str, content: impl IntoElement, window: &mut Window, cx: &mut App) -> AnyElement {
-    let p = enter(ElementId::NamedInteger(id.into(), 2), Spring::SMOOTH, window, cx);
-    let rise = if motion::reduced_motion() { 0. } else { 6. * (1. - p) };
-    div().relative().top(px(rise)).w_full().opacity(p).child(content).into_any_element()
+/// The same pulse as the feed placeholders, with a static fallback in Classic.
+pub fn loading_skeleton(id: ElementId, window: &mut Window, cx: &mut App) -> gpui_kit::Div {
+    if ui::ink::theme::hosting() {
+        ui::ink::skeleton(id, window, cx)
+    } else {
+        skeleton(cx)
+    }
 }
 
 /// Procedural photo with a skeleton underneath; fades in only if it wasn't ready on first paint.

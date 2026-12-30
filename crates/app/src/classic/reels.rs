@@ -900,10 +900,9 @@ impl Render for ExploreView {
         let (cols, tile_w, tile_h, grid_w) = crate::classic::profile::grid_dims(avail, if avail.clamp(300., 1480.) >= 1100. { 4 } else { 3 }, 1480.);
         let posts = &self.posts;
         let can_page = self.next.is_some() && self.error.is_none();
-        let explore_loading = posts.is_empty() && (self.loading || can_page);
         let explore_body: gpui_kit::AnyElement = if posts.is_empty() {
-            if self.loading {
-                crate::classic::widgets::slow_skeleton("explore-skel", window, cx, |cx| crate::classic::profile::grid_skeleton(cols, tile_w, tile_h, cx))
+            if self.loading || can_page {
+                crate::classic::profile::grid_skeleton("explore-skel", cols, tile_w, tile_h, 3, window, cx)
             } else if let Some(why) = self.error.clone() {
                 ui::error_state(why, crate::classic::widgets::retry(cx, |this, cx| this.load(this.next.is_some(), cx)), cx)
             } else {
@@ -923,11 +922,15 @@ impl Render for ExploreView {
             .flex_col()
             .child(div().flex_shrink_0().flex().flex_col().items_center()
                 .child(div().w(px(grid_w)).pt(px(32.)).pb_4().type_style(Type::Title1).text_color(t.text).child("Explore"))
-                .child(ui::ink::feel::reveal("explore-reveal", if explore_loading { 0 } else { 1 }, explore_body, window, cx))
+                .child(explore_body)
                 .when(can_page && !self.loading, |d| d.child(crate::classic::widgets::next_page_trigger(
                     self.scroll.clone(), crate::classic::widgets::retry(cx, |this, cx| this.load(true, cx)),
                 )))
-                .when(self.loading && !posts.is_empty(), |d| d.child(crate::classic::widgets::paging_indicator(cx)))
+                .when(self.loading && !posts.is_empty(), |d| {
+                    d.child(div().mt(px(crate::classic::profile::grid_gap())).child(
+                        crate::classic::profile::grid_skeleton("explore-more-skel", cols, tile_w, tile_h, 1, window, cx),
+                    ))
+                })
                 .when_some(self.error.clone().filter(|_| !posts.is_empty()), |d, why| d.child(ui::error_state(
                     why, crate::classic::widgets::retry(cx, |this, cx| this.load(true, cx)), cx,
                 )))

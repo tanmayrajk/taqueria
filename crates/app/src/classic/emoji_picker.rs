@@ -599,9 +599,10 @@ pub(crate) fn double_click_reaction_settings(window: &mut Window, cx: &mut App) 
     let open = window.use_keyed_state("settings-dbl-reaction-open", cx, |_, _| false);
     let is_open = *open.read(cx);
     let custom = crate::settings::custom_double_click_reaction();
+    let first = crate::settings::quick_reactions()[0];
     let active = crate::settings::double_click_reaction();
     let t = theme(cx).clone();
-    let caption = if custom.is_some() {
+    let caption = if custom.is_some_and(|c| c != first) {
         "Custom emoji for double-clicking messages".to_owned()
     } else {
         "Follows the first emoji in your reaction toolbar".to_owned()
@@ -612,14 +613,18 @@ pub(crate) fn double_click_reaction_settings(window: &mut Window, cx: &mut App) 
         .flex()
         .items_center()
         .gap_2()
-        .when(custom.is_some(), |d| {
+        .when(custom.is_some_and(|c| c != first), |d| {
             d.child(
                 div()
                     .id("settings-dbl-reaction-reset")
+                    .aria_label(format!("Use {first}"))
                     .px_2()
                     .py_1()
                     .rounded(radius::MD)
                     .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap_1()
                     .type_style(Type::Caption)
                     .text_color(t.text_secondary)
                     .hover(|d| d.bg(t.surface4).text_color(t.text))
@@ -631,7 +636,8 @@ pub(crate) fn double_click_reaction_settings(window: &mut Window, cx: &mut App) 
                         });
                         cx.refresh_windows();
                     })
-                    .child("Use first"),
+                    .child("Use")
+                    .child(emoji_image(first, 14., cx)),
             )
         })
         .child(

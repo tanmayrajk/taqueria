@@ -3513,25 +3513,30 @@ impl MessagesView {
             let me = me.clone();
             move |cx: &mut gpui_kit::App| drop(me.update(cx, |this, cx| f(this, id, cx)))
         };
-        let mut items = Vec::new();
-        if !is_group(thread) {
+        let mut items = vec![
+            crate::classic::ctxmenu::item(if pinned { "Unpin" } else { "Pin" }, act(Self::toggle_pin)).icon("pin"),
+            crate::classic::ctxmenu::item(if muted { "Unmute" } else { "Mute" }, act(Self::toggle_mute)).icon(if muted { "bell" } else { "bell-off" }),
+            crate::classic::ctxmenu::item("Delete", act(Self::delete_chat)).icon("trash-2").danger(),
+        ];
+        let (copy_label, link) = if is_group(thread) {
+            ("Copy group link", cx.global::<Data>().0.thread_url(id))
+        } else {
             let username = user(cx, thread.user).username.clone();
-            if !username.is_empty() {
-                let link = format!("https://www.instagram.com/{username}/");
-                let copy = link.clone();
-                items.push(
-                    crate::classic::ctxmenu::item("Copy profile link", move |cx| {
-                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy));
-                        crate::classic::shell::toast(cx, "Link copied to clipboard", "", 0);
-                    })
-                    .icon("link"),
-                );
-                items.push(crate::classic::ctxmenu::item("Open in browser", move |cx| cx.open_url(&link)).icon("external-link"));
-            }
+            let link = (!username.is_empty()).then(|| format!("https://www.instagram.com/{username}/"));
+            ("Copy profile link", link)
+        };
+        if let Some(link) = link {
+            let copy = link.clone();
+            items.push(crate::classic::ctxmenu::sep());
+            items.push(
+                crate::classic::ctxmenu::item(copy_label, move |cx| {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy));
+                    crate::classic::shell::toast(cx, "Link copied to clipboard", "", 0);
+                })
+                .icon("link"),
+            );
+            items.push(crate::classic::ctxmenu::item("Open in browser", move |cx| cx.open_url(&link)).icon("external-link"));
         }
-        items.push(crate::classic::ctxmenu::item(if pinned { "Unpin" } else { "Pin" }, act(Self::toggle_pin)).icon("pin"));
-        items.push(crate::classic::ctxmenu::item(if muted { "Unmute" } else { "Mute" }, act(Self::toggle_mute)).icon(if muted { "bell" } else { "bell-off" }));
-        items.push(crate::classic::ctxmenu::item("Delete", act(Self::delete_chat)).icon("trash-2").danger());
         items
     }
 

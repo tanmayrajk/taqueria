@@ -864,6 +864,13 @@ impl DataSource for InstagramDataSource {
         self.reg.lock().unwrap().threads.iter().find(|(_, t)| t.one_to_one == Some(user)).map(|(&id, _)| id)
     }
 
+    fn thread_url(&self, thread: u64) -> Option<String> {
+        let reg = self.reg.lock().unwrap();
+        let t = reg.threads.get(&thread)?;
+        let key = if t.thread_id.is_empty() { &t.fbid } else { &t.thread_id };
+        (!key.is_empty()).then(|| format!("https://www.instagram.com/direct/t/{key}/"))
+    }
+
     fn set_like(&self, post: &Post, on: bool) -> Result<(), String> {
         self.client.set_like(&self.media_pk(post)?, on)
     }

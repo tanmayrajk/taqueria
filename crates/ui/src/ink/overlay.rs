@@ -208,15 +208,22 @@ impl Render for Menu {
         let t = self.t.value();
         let seg = |end: f32| Ease::OutCirc.apply((t / end).min(1.));
         let (fw, fh, op) = (lerp(0.5, 1., seg(0.6)), lerp(0.3, 1., seg(0.9)), lerp(0.2, 1., seg(0.3)) * self.fade.value());
-        let tile_only = !self.entries.is_empty()
-            && self.entries.len() <= 3
-            && self.entries.iter().all(|e| matches!(e, Entry::Item { icon: Some(_), shortcut: None, .. }));
-        let w = if tile_only { 236. } else { self.width };
-        let full_h = if tile_only { 64. } else { MENU_PAD * 2. + self.entries.iter().map(Entry::height).sum::<f32>() };
+        let has_leading_tiles = !self.entries.is_empty()
+            && self.entries.iter().take(3).all(|e| matches!(e, Entry::Item { icon: Some(_), shortcut: None, .. }))
+            && (self.entries.len() <= 3 || matches!(self.entries.get(3), Some(Entry::Sep)));
+        let tile_only = has_leading_tiles && self.entries.len() <= 3;
+        let w = if has_leading_tiles { 236. } else { self.width };
+        let full_h = if tile_only {
+            64.
+        } else if has_leading_tiles {
+            MENU_PAD * 2. + 56. + self.entries[3..].iter().map(Entry::height).sum::<f32>()
+        } else {
+            MENU_PAD * 2. + self.entries.iter().map(Entry::height).sum::<f32>()
+        };
         let inner_r = nest(radius::R12, &[MENU_PAD]);
         let blinking = self.picked.is_some();
-        let body: AnyElement = if tile_only {
-            let tiles = self.entries.iter().enumerate().map(|(ix, e)| {
+        let tile_row = |count: usize, cx: &mut Context<Self>| {
+            let tiles = self.entries.iter().enumerate().take(count).map(|(ix, e)| {
                 let Entry::Item { label, icon, danger, .. } = e else { unreachable!() };
                 let fg = if *danger { i.danger } else { i.text };
                 let icon_fg = if *danger { i.danger } else { i.text2 };
@@ -250,44 +257,56 @@ impl Render for Menu {
                     }))
                     .on_click(cx.listener(move |this, _, window, cx| this.pick(ix, window, cx)))
             });
-            div().w(px(w - 2.)).h(px(full_h)).p(px(MENU_PAD)).flex().flex_row().items_stretch().gap(px(4.)).children(tiles).into_any_element()
-        } else {
-            let rows = self.entries.iter().enumerate().map(|(ix, e)| -> AnyElement {
-                match e {
-                    Entry::Sep => div().h(px(9.)).flex().items_center().child(div().h(px(1.)).w_full().bg(i.edge)).into_any_element(),
-                    Entry::Header(l) => div().h(px(28.)).px(px(8.)).flex().items_center().ink(T::Xs).text_color(i.text3).child(l.clone()).into_any_element(),
-                    Entry::Item { label, icon, shortcut, danger, .. } => {
-                        let fg = if *danger { i.danger } else { i.text };
-                        let lit = self.active == Some(ix);
-                        div()
-                            .id(ix)
-                            .h(px(ITEM_H))
-                            .px(px(8.))
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .rounded(px(inner_r))
-                            .when(lit, |d| d.bg(i.hover))
-                            .when(!blinking, |d| d.hover(|s| s.bg(ink().hover)))
-                            .text_color(fg)
-                            .ink(T::Body)
-                            .role(gpui_kit::Role::MenuItem)
-                            .aria_label(label.clone())
-                            .when_some(*icon, |d, n| d.child(glyph(n, 16.).text_color(if *danger { i.danger } else { i.text2 })))
-                            .child(div().flex_1().min_w_0().truncate().child(label.clone()))
-                            .when_some(shortcut.clone(), |d, k| d.child(div().ink(T::Sm).text_color(i.text3).child(k)))
-                            .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                                if this.active != Some(ix) && this.picked.is_none() {
-                                    this.active = Some(ix);
-                                    cx.notify();
-                                }
-                            }))
-                            .on_click(cx.listener(move |this, _, window, cx| this.pick(ix, window, cx)))
-                            .into_any_element()
+            div().h(px(if tile_only { full_h - MENU_PAD * 2. } else { 56. })).flex().flex_row().items_stretch().gap(px(4.)).children(tiles)
+        };
+        let row_list = |start: usize, cx: &mut Context<Self>| -> Vec<AnyElement> {
+            self.entries
+                .iter()
+                .enumerate()
+                .skip(start)
+                .map(|(ix, e)| -> AnyElement {
+                    match e {
+                        Entry::Sep => div().h(px(9.)).flex().items_center().child(div().h(px(1.)).w_full().bg(i.edge)).into_any_element(),
+                        Entry::Header(l) => div().h(px(28.)).px(px(8.)).flex().items_center().ink(T::Xs).text_color(i.text3).child(l.clone()).into_any_element(),
+                        Entry::Item { label, icon, shortcut, danger, .. } => {
+                            let fg = if *danger { i.danger } else { i.text };
+                            let lit = self.active == Some(ix);
+                            div()
+                                .id(ix)
+                                .h(px(ITEM_H))
+                                .px(px(8.))
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .rounded(px(inner_r))
+                                .when(lit, |d| d.bg(i.hover))
+                                .when(!blinking, |d| d.hover(|s| s.bg(ink().hover)))
+                                .text_color(fg)
+                                .ink(T::Body)
+                                .role(gpui_kit::Role::MenuItem)
+                                .aria_label(label.clone())
+                                .when_some(*icon, |d, n| d.child(glyph(n, 16.).text_color(if *danger { i.danger } else { i.text2 })))
+                                .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                                .when_some(shortcut.clone(), |d, k| d.child(div().ink(T::Sm).text_color(i.text3).child(k)))
+                                .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                                    if this.active != Some(ix) && this.picked.is_none() {
+                                        this.active = Some(ix);
+                                        cx.notify();
+                                    }
+                                }))
+                                .on_click(cx.listener(move |this, _, window, cx| this.pick(ix, window, cx)))
+                                .into_any_element()
+                        }
                     }
-                }
-            });
-            div().w(px(w - 2.)).p(px(MENU_PAD)).flex().flex_col().children(rows).into_any_element()
+                })
+                .collect()
+        };
+        let body: AnyElement = if tile_only {
+            div().w(px(w - 2.)).h(px(full_h)).p(px(MENU_PAD)).child(tile_row(self.entries.len(), cx)).into_any_element()
+        } else if has_leading_tiles {
+            div().w(px(w - 2.)).p(px(MENU_PAD)).flex().flex_col().child(tile_row(3, cx)).children(row_list(3, cx)).into_any_element()
+        } else {
+            div().w(px(w - 2.)).p(px(MENU_PAD)).flex().flex_col().children(row_list(0, cx)).into_any_element()
         };
         deferred(
             anchored().position(self.at).anchor(self.corner).snap_to_window_with_margin(px(8.)).child(

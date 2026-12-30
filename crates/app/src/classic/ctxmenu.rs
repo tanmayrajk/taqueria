@@ -28,18 +28,25 @@ pub struct Item {
     pub(crate) danger: bool,
     /// A section title: not clickable, skipped by the keyboard.
     pub(crate) header: bool,
+    /// A horizontal divider between items (also splits a leading 3-up tile row from rows below).
+    pub(crate) sep: bool,
     /// Marked with a check (the current choice in a list).
     pub(crate) checked: bool,
     pub(crate) run: Box<dyn FnOnce(&mut App)>,
 }
 
 pub fn item(label: impl Into<SharedString>, run: impl FnOnce(&mut App) + 'static) -> Item {
-    Item { label: label.into(), icon: None, danger: false, header: false, checked: false, run: Box::new(run) }
+    Item { label: label.into(), icon: None, danger: false, header: false, sep: false, checked: false, run: Box::new(run) }
 }
 
 /// A small section title between items.
 pub fn header(label: impl Into<SharedString>) -> Item {
     Item { header: true, ..item(label, |_| {}) }
+}
+
+/// A hairline divider between items.
+pub fn sep() -> Item {
+    Item { sep: true, ..item("", |_| {}) }
 }
 
 impl Item {
@@ -104,7 +111,7 @@ impl CtxMenu {
     }
 
     fn pick(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open.as_ref().is_some_and(|o| o.items.get(ix).is_some_and(|i| i.header)) {
+        if self.open.as_ref().is_some_and(|o| o.items.get(ix).is_some_and(|i| i.header || i.sep)) {
             return;
         }
         if let Some(mut o) = self.close(window, cx) {
@@ -125,7 +132,7 @@ impl CtxMenu {
                 let mut s = o.sel.unwrap_or(if step == 1 { n - 1 } else { 0 });
                 loop {
                     s = (s + step) % n;
-                    if !o.items[s].header {
+                    if !o.items[s].header && !o.items[s].sep {
                         break;
                     }
                 }
@@ -150,14 +157,17 @@ impl Render for CtxMenu {
         let a = crate::classic::widgets::enter(ElementId::NamedInteger("ctx-in".into(), self.epoch), Spring::SNAPPY, window, cx);
         // Lists with a current choice keep a check column so labels line up.
         let checks = o.items.iter().any(|i| i.checked);
-        let tile_only = !o.items.is_empty() && o.items.len() <= 3 && o.items.iter().all(|i| i.icon.is_some() && !i.header && !i.checked);
-        let body: AnyElement = if tile_only {
+        let has_leading_tiles = !o.items.is_empty()
+            && o.items.iter().take(3).all(|i| i.icon.is_some() && !i.header && !i.sep && !i.checked)
+            && (o.items.len() <= 3 || o.items.get(3).is_some_and(|i| i.sep));
+        let tile_only = has_leading_tiles && o.items.len() <= 3;
+        let render_tiles = |count: usize, cx: &mut Context<Self>| {
             div()
                 .flex()
                 .flex_row()
                 .items_stretch()
                 .gap_1()
-                .children(o.items.iter().enumerate().map(|(ix, it)| {
+                .children(o.items.iter().enumerate().take(count).map(|(ix, it)| {
                     let glyph = it.icon.unwrap_or("copy");
                     let color = if it.danger { t.heart } else { t.text };
                     div()
@@ -186,13 +196,16 @@ impl Render for CtxMenu {
                         .child(ui::icon(glyph, 16., color))
                         .child(div().truncate().child(it.label.clone()))
                 }))
-                .into_any_element()
-        } else {
-            let rows: Vec<AnyElement> = o
-                .items
+        };
+        let render_rows = |start: usize, cx: &mut Context<Self>| -> Vec<AnyElement> {
+            o.items
                 .iter()
                 .enumerate()
+                .skip(start)
                 .map(|(ix, it)| {
+                    if it.sep {
+                        return div().h(px(9.)).px_2().flex().items_center().child(div().h(px(1.)).w_full().bg(t.border_subtle)).into_any_element();
+                    }
                     if it.header {
                         return div().h(px(26.)).px_3().pt(px(6.)).flex().items_center().type_style(Type::Caption).text_color(t.text_tertiary).child(it.label.clone()).into_any_element();
                     }
@@ -220,8 +233,14 @@ impl Render for CtxMenu {
                         .child(div().min_w_0().truncate().child(it.label.clone()))
                         .into_any_element()
                 })
-                .collect();
-            div().flex().flex_col().children(rows).into_any_element()
+                .collect()
+        };
+        let body: AnyElement = if tile_only {
+            render_tiles(o.items.len(), cx).into_any_element()
+        } else if has_leading_tiles {
+            div().flex().flex_col().child(render_tiles(3, cx)).children(render_rows(3, cx)).into_any_element()
+        } else {
+            div().flex().flex_col().children(render_rows(0, cx)).into_any_element()
         };
         root.child(
             deferred(
@@ -232,8 +251,8 @@ impl Render for CtxMenu {
                         .top(px((1. - a) * -6.))
                         .opacity(a)
                         .occlude()
-                        .when(tile_only, |d| d.w(px(236.)).p_2().rounded(radius::XL).border_1().border_color(t.border_subtle))
-                        .when(!tile_only, |d| d.min_w(px(208.)).max_w(px(360.)).p_1().rounded(radius::LG))
+                        .when(has_leading_tiles, |d| d.w(px(236.)).p_2().rounded(radius::XL).border_1().border_color(t.border_subtle))
+                        .when(!has_leading_tiles, |d| d.min_w(px(208.)).max_w(px(360.)).p_1().rounded(radius::LG))
                         .bg(t.surface3)
                         .shadow(t.e2())
                         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())

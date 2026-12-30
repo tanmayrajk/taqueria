@@ -1146,6 +1146,9 @@ pub(crate) fn open_menu(cx: &mut App, pos: gpui_kit::Point<gpui_kit::Pixels>, it
     let entries: Vec<Entry> = items
         .into_iter()
         .map(|it| {
+            if it.sep {
+                return Entry::Sep;
+            }
             if it.header {
                 return Entry::Header(it.label);
             }

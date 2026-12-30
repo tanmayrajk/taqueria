@@ -464,6 +464,37 @@ pub(crate) struct ReplyDrag {
     pub(crate) offset: f32,
 }
 
+/// Detect an open `:query` shortcode right before `cursor`, skipping times (`12:30`) and URLs (`https://`).
+fn colon_query_at(text: &str, cursor: usize) -> Option<(usize, &str)> {
+    let before = text.get(..cursor)?;
+    let colon = before.rfind(':')?;
+    let prev = before[..colon].chars().next_back();
+    if !prev.is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '\'')) {
+        return None;
+    }
+    let q = &before[colon + 1..];
+    if q.len() < 2 || !q.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+')) {
+        return None;
+    }
+    Some((colon, q))
+}
+
+/// Detect a completed `:code:` right before `cursor` for instant auto-replace.
+fn completed_colon_at(text: &str, cursor: usize) -> Option<(usize, &str)> {
+    let before = text.get(..cursor)?;
+    let body = before.strip_suffix(':')?;
+    let open = body.rfind(':')?;
+    let prev = body[..open].chars().next_back();
+    if !prev.is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '\'')) {
+        return None;
+    }
+    let code = &body[open + 1..];
+    if code.len() < 2 || !code.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+')) {
+        return None;
+    }
+    Some((open, code))
+}
+
 pub(crate) struct SendingUpload {
     pub(crate) id: u64,
     pub(crate) thread_id: u64,
@@ -562,6 +593,8 @@ pub struct MessagesView {
     pub(crate) unfolded: HashSet<u64>,
     /// The @ picker in a group chat: where its `@` is in the message box text, and the row picked.
     pub(crate) mention: Option<(usize, usize)>,
+    /// The :emoji: shortcode picker: where its `:` is in the message box text, and the row picked.
+    pub(crate) emoji_at: Option<(usize, usize)>,
     /// Sees keys in the message box before its own bindings (see `composer_key`).
     _composer_keys: gpui_kit::Subscription,
     /// Cursor of the next page of chats; `None` once they're all loaded.
@@ -761,6 +794,7 @@ impl MessagesView {
                 let has = !input.read(cx).value().trim().is_empty();
                 this.set_has_text(has, cx);
                 this.update_mention(cx);
+                this.update_emoji_shortcodes(window, cx);
                 // Only your keystrokes say "typing", not a draft or a cleared box after sending.
                 if let Some(p) = this.pane.as_ref().filter(|_| gpui_kit::Focusable::focus_handle(input.read(cx), cx).is_focused(window)) {
                     crate::classic::presence::typed(cx, &p.thread.clone(), !has);
@@ -890,6 +924,7 @@ impl MessagesView {
             dock: false,
             unfolded: HashSet::new(),
             mention: None,
+            emoji_at: None,
             _composer_keys: composer_keys,
             inbox_next: None,
             older_threads: Vec::new(),
@@ -2098,6 +2133,21 @@ impl MessagesView {
     /// Esc are bound by the text box, so listeners never see them). True: handled, the box doesn't get it.
     fn composer_key(&mut self, k: &gpui_kit::Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let m = &k.modifiers;
+        // The :emoji: picker takes Up / Down / Enter / Tab / Esc while it's open.
+        if let Some((at, sel)) = self.emoji_at
+            && !(m.shift || m.alt || m.control || m.platform)
+        {
+            let n = self.emoji_shortcode_hits(cx).len();
+            let key = k.key.as_str();
+            match key {
+                "up" | "down" if n > 0 => self.emoji_at = Some((at, if key == "up" { (sel + n - 1) % n } else { (sel + 1) % n })),
+                "enter" | "tab" if n > 0 => self.pick_emoji_shortcode(sel, window, cx),
+                "escape" => self.emoji_at = None,
+                _ => return false,
+            }
+            cx.notify();
+            return true;
+        }
         // The @ picker takes Up / Down / Enter / Tab / Esc while it's open.
         if let Some((at, sel)) = self.mention
             && !(m.shift || m.alt || m.control || m.platform)
@@ -2251,8 +2301,117 @@ impl MessagesView {
         )
     }
 
+    fn update_emoji_shortcodes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (text, cursor) = {
+            let c = self.composer.read(cx);
+            (c.value().to_string(), c.cursor())
+        };
+        if let Some((open, code)) = completed_colon_at(&text, cursor)
+            && let Some(emoji) = crate::classic::emoji_picker::exact_shortcode(code)
+        {
+            let head = format!("{}{emoji}", &text[..open]);
+            let new = format!("{head}{}", &text[cursor..]);
+            let line = head.matches('\n').count() as u32;
+            let character = head.rsplit('\n').next().unwrap_or("").chars().count() as u32;
+            self.emoji_at = None;
+            self.composer.update(cx, |c, cx| {
+                c.set_value(new, window, cx);
+                emoji_tokens(c, cx);
+                c.set_cursor_position(gpui_kit::base::input::Position { line, character }, window, cx);
+            });
+            self.set_has_text(true, cx);
+            cx.notify();
+            return;
+        }
+        let next = colon_query_at(&text, cursor)
+            .filter(|(_, q)| !crate::classic::emoji_picker::search_shortcodes(q, 1).is_empty())
+            .map(|(at, _)| at);
+        let sel = self.emoji_at.filter(|(a, _)| Some(*a) == next).map_or(0, |(_, s)| s);
+        self.emoji_at = next.map(|a| (a, sel));
+        cx.notify();
+    }
+
+    pub(crate) fn emoji_shortcode_hits(&self, cx: &gpui_kit::App) -> Vec<(String, String)> {
+        let Some((at, _)) = self.emoji_at else { return Vec::new() };
+        let c = self.composer.read(cx);
+        let text = c.value().to_string();
+        let Some(q) = text.get(at + 1..c.cursor()) else { return Vec::new() };
+        crate::classic::emoji_picker::search_shortcodes(q, 8)
+    }
+
+    pub(crate) fn pick_emoji_shortcode(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((at, _)) = self.emoji_at else { return };
+        let Some((_, emoji)) = self.emoji_shortcode_hits(cx).get(ix).cloned() else { return };
+        let (text, cursor) = {
+            let c = self.composer.read(cx);
+            (c.value().to_string(), c.cursor())
+        };
+        let head = format!("{}{emoji} ", &text[..at]);
+        let new = format!("{head}{}", &text[cursor..]);
+        let line = head.matches('\n').count() as u32;
+        let character = head.rsplit('\n').next().unwrap_or("").chars().count() as u32;
+        self.emoji_at = None;
+        self.composer.update(cx, |c, cx| {
+            c.set_value(new, window, cx);
+            emoji_tokens(c, cx);
+            c.set_cursor_position(gpui_kit::base::input::Position { line, character }, window, cx);
+        });
+        self.set_has_text(true, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn emoji_shortcode_popup(&self, _window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (_, sel) = self.emoji_at?;
+        let hits = self.emoji_shortcode_hits(cx);
+        if hits.is_empty() {
+            return None;
+        }
+        let t = theme(cx).clone();
+        let rows: Vec<AnyElement> = hits
+            .iter()
+            .enumerate()
+            .map(|(i, (code, emoji))| {
+                div()
+                    .id(ElementId::NamedInteger("emoji-sc-row".into(), i as u64))
+                    .h(px(40.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .rounded(radius::MD)
+                    .cursor_pointer()
+                    .when(i == sel, |d| d.bg(t.overlay_hover))
+                    .hover(|s| s.bg(t.overlay_hover))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| this.pick_emoji_shortcode(i, window, cx)))
+                    .child(crate::classic::emoji_picker::emoji_str_image(emoji, 24., cx))
+                    .child(div().truncate().type_style(Type::Body).text_color(t.text).child(format!(":{code}:")))
+                    .into_any_element()
+            })
+            .collect();
+        Some(
+            div()
+                .id("emoji-shortcode-popup")
+                .absolute()
+                .left(px(12.))
+                .bottom(px(64.))
+                .w(px(280.))
+                .max_h(px(340.))
+                .overflow_y_scroll()
+                .p_1()
+                .map(|d| crate::classic::widgets::dialog_card(d, radius::LG, t.surface3, &t))
+                .occlude()
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
     /// Close whichever message menu or emoji picker is open; returns true if something closed.
     pub(crate) fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.emoji_at.take().is_some() {
+            cx.notify();
+            return true;
+        }
         if self.emoji_open {
             self.toggle_emoji(false, cx);
             self.composer.update(cx, |c, cx| c.focus(window, cx));
@@ -5495,6 +5654,7 @@ impl MessagesView {
             .children(editing_bar)
             .children(reply)
             .children(self.mention_popup(window, cx))
+            .children(self.emoji_shortcode_popup(window, cx))
             .key_context("Composer")
             .on_action(cx.listener(|this, _: &PasteMedia, window, cx| {
                 if !this.paste_media(cx)
@@ -6193,6 +6353,18 @@ mod tests {
         assert_eq!(share_link("0", false), None);
         assert_eq!(share_link("", true), None);
         assert_eq!(share_link("not-an-id", false), None);
+    }
+
+    #[test]
+    fn colon_trigger_skips_times_and_urls() {
+        assert_eq!(colon_query_at("12:30", 5), None);
+        assert_eq!(colon_query_at("https://example.com", 10), None);
+        assert_eq!(colon_query_at(":a", 2), None);
+        assert_eq!(colon_query_at(": fi", 4), None);
+        assert_eq!(colon_query_at(":fi", 3), Some((0, "fi")));
+        assert_eq!(colon_query_at("yo :hea", 7), Some((3, "hea")));
+        assert_eq!(completed_colon_at("yo :fire:", 9), Some((3, "fire")));
+        assert_eq!(completed_colon_at("12:30:", 6), None);
     }
 }
 

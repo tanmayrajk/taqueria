@@ -420,6 +420,88 @@ struct PickerState {
     _sub: Subscription,
 }
 
+/// Turn a Unicode emoji name (`"rolling on the floor laughing"`) into a `:shortcode:` (`"rolling_on_the_floor_laughing"`).
+pub fn shortcode(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut sep = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if sep && !out.is_empty() {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+            sep = false;
+        } else if ch == '+' || ch == '-' || ch == ' ' || ch == '_' {
+            sep = true;
+        }
+    }
+    out
+}
+
+/// Emoji matching a typed `:query` (without the leading `:`), best matches first.
+/// Uses the saved skin tone when the emoji has one.
+pub fn search_shortcodes(query: &str, limit: usize) -> Vec<(String, String)> {
+    let q = query.trim().to_ascii_lowercase().replace('-', "_");
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let tone = crate::settings::emoji_tone();
+    let kw_map = names();
+    let mut matches: Vec<(u8, usize, String, String)> = Vec::new();
+    let mut seen = HashSet::new();
+    for it in items() {
+        let code = shortcode(it.name);
+        if code.is_empty() {
+            continue;
+        }
+        let extra = it.text.chars().next().and_then(|c| kw_map.get(&c)).copied().unwrap_or("");
+        let rank = if code == q {
+            Some(0)
+        } else if code.starts_with(&q) {
+            Some(1)
+        } else if extra.split_whitespace().any(|w| w == q) {
+            Some(2)
+        } else if extra.split_whitespace().any(|w| w.starts_with(&q)) {
+            Some(3)
+        } else if code.contains(&q) {
+            Some(4)
+        } else {
+            None
+        };
+        if let Some(rank) = rank {
+            let emoji = shown(it, tone).to_owned();
+            if seen.insert(emoji.clone()) {
+                matches.push((rank, code.len(), code, emoji));
+            }
+        }
+    }
+    matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    matches.into_iter().take(limit).map(|(_, _, code, emoji)| (code, emoji)).collect()
+}
+
+/// Exact `:code:` lookup for auto-replace on closing colon.
+pub fn exact_shortcode(query: &str) -> Option<String> {
+    let q = query.trim().to_ascii_lowercase().replace('-', "_");
+    if q.len() < 2 {
+        return None;
+    }
+    let tone = crate::settings::emoji_tone();
+    let kw_map = names();
+    // Exact Unicode shortcode match first, then unique-first keyword match.
+    for it in items() {
+        if shortcode(it.name) == q {
+            return Some(shown(it, tone).to_owned());
+        }
+    }
+    for it in items() {
+        let extra = it.text.chars().next().and_then(|c| kw_map.get(&c)).copied().unwrap_or("");
+        if extra.split_whitespace().any(|w| w == q) {
+            return Some(shown(it, tone).to_owned());
+        }
+    }
+    None
+}
+
 /// The emoji an item is with the picked skin tone.
 fn shown(it: &Item, tone: usize) -> &str {
     match (&it.tones, tone) {
@@ -663,5 +745,16 @@ mod tests {
         assert!(flat.len() > 1500 && rows.len() > 150);
         let (_, hits) = super::rows("thumbs up");
         assert!(!hits.is_empty());
+    }
+
+    #[test]
+    fn shortcode_search_and_exact_match() {
+        assert_eq!(super::shortcode("rolling on the floor laughing"), "rolling_on_the_floor_laughing");
+        assert_eq!(super::exact_shortcode("fire").as_deref(), Some("🔥"));
+        assert_eq!(super::exact_shortcode("red_heart").as_deref(), Some("❤️"));
+        assert_eq!(super::exact_shortcode("a"), None);
+        assert_eq!(super::exact_shortcode("not_an_emoji_xyz"), None);
+        let hits = super::search_shortcodes("fir", 5);
+        assert_eq!(hits.first().map(|(c, _)| c.as_str()), Some("fire"));
     }
 }

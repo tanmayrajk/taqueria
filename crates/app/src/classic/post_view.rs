@@ -696,11 +696,15 @@ impl Render for PostView {
                     ),
             );
 
+        let r_outer = if ink { px(16.) } else { radius::MD };
+        let r_inner = if ink { px(15.) } else { radius::MD };
         let panel = div()
             .w(px(PANEL_W))
             .h(px(h))
             .flex()
             .flex_col()
+            .rounded_tr(r_inner)
+            .rounded_br(r_inner)
             .bg(if ink { ui::ink::ink().overlay } else { t.bg_app })
             .child(header)
             .child(div().id("pv-scroll").flex_1().min_h_0().overflow_y_scroll().children(caption).child(comments).children(mine))
@@ -761,15 +765,18 @@ impl Render for PostView {
                         .flex()
                         .flex_row()
                         .overflow_hidden()
-                        .bg(gpui_kit::black())
-                        .when(!ink, |d| d.rounded(radius::MD).shadow(t.e3()))
-                        .when(ink, |d| d.rounded(px(16.)).border_1().border_color(ui::ink::ink().edge).shadow(ui::ink::shadow_lg()))
+                        .rounded(r_outer)
+                        .when(!ink, |d| d.shadow(t.e3()))
+                        .when(ink, |d| d.border_1().border_color(ui::ink::ink().edge).shadow(ui::ink::shadow_lg()))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
                                 .id("pv-media")
                                 .w(px(media_w))
                                 .h(px(h))
+                                .rounded_tl(r_inner)
+                                .rounded_bl(r_inner)
+                                .overflow_hidden()
                                 .bg(gpui_kit::black())
                                 .on_mouse_down(MouseButton::Right, {
                                     let post = p.clone();

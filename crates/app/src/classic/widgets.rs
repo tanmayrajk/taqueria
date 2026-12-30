@@ -56,6 +56,23 @@ pub fn retry<V: 'static>(cx: &Context<V>, f: impl Fn(&mut V, &mut Context<V>) + 
     }
 }
 
+/// Check after layout, so this also fills a viewport that's taller than the first page.
+/// The caller only mounts the trigger when it has a cursor and no request or error pending.
+pub fn next_page_trigger(scroll: gpui_kit::ScrollHandle, load: impl FnOnce(&mut Window, &mut App) + 'static) -> impl IntoElement {
+    gpui_kit::canvas(
+        move |_, window, cx| {
+            if scroll.bounds().size.height > px(0.) && scroll.max_offset().y + scroll.offset().y <= px(480.) {
+                window.defer(cx, load);
+            }
+        },
+        |_, _, _, _| {},
+    ).size_0()
+}
+
+pub fn paging_indicator(cx: &App) -> gpui_kit::Div {
+    div().py_4().type_style(Type::Callout).text_color(theme(cx).text_secondary).child("Loading more…")
+}
+
 /// Loaded content fades and rises softly into place on a smooth spring.
 pub fn fade_in(id: &'static str, content: impl IntoElement, window: &mut Window, cx: &mut App) -> AnyElement {
     let p = enter(ElementId::NamedInteger(id.into(), 2), Spring::SMOOTH, window, cx);

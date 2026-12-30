@@ -127,9 +127,9 @@ pub trait DataSource: Send + Sync + 'static {
     fn search(&self, query: &str) -> SearchHits {
         SearchHits { users: self.search_users(query), ..Default::default() }
     }
-    /// Posts of a hashtag or place page.
-    fn collection(&self, _key: &CollectionKey) -> Vec<Post> {
-        Vec::new()
+    /// Posts of a hashtag or place page, or one page of your activity.
+    fn collection_page(&self, _key: &CollectionKey, _after: Option<&str>) -> Result<net::api::Page<CollectionEntry>, String> {
+        Ok(net::api::Page { items: Vec::new(), next_cursor: None })
     }
     /// A profile tab's first page (`cursor` None) or next page: Posts (0), Reposts (2), Tagged (3).
     /// The cursor that comes back is for the page after (`None`: that's all).
@@ -204,13 +204,13 @@ pub trait DataSource: Send + Sync + 'static {
     fn reels(&self, _more: bool) -> Vec<Post> {
         Vec::new()
     }
-    /// Explore grid: first page, then (`more`) the next ones.
-    fn explore(&self, _more: bool) -> Vec<Post> {
-        Vec::new()
+    /// Explore grid: first page, or the next page for a cursor.
+    fn explore_page(&self, _after: Option<&str>) -> Result<net::api::Page<Post>, String> {
+        Ok(net::api::Page { items: Vec::new(), next_cursor: None })
     }
     /// Saved posts: all, or one collection.
-    fn saved(&self, _collection: Option<&str>) -> Vec<Post> {
-        Vec::new()
+    fn saved_page(&self, _collection: Option<&str>, _after: Option<&str>) -> Result<net::api::Page<Post>, String> {
+        Ok(net::api::Page { items: Vec::new(), next_cursor: None })
     }
     fn collections(&self) -> Vec<SavedCollection> {
         Vec::new()
@@ -229,10 +229,6 @@ pub trait DataSource: Send + Sync + 'static {
     }
     /// Tell a chat you're typing (`on`) or stopped. 1:1 chats only, like Instagram's web app.
     fn send_typing(&self, _thread: &Thread, _on: bool) {}
-    /// Your comments, newest first: (the post, your comment, Instagram's "17h").
-    fn my_comments(&self) -> Vec<(Post, String, String)> {
-        Vec::new()
-    }
     /// One archive day's stories.
     fn archive_day(&self, _day: &str) -> Vec<ArchivedStory> {
         Vec::new()
@@ -377,6 +373,12 @@ pub struct SearchHits {
     pub hashtags: Vec<(String, String)>,
     /// (location id, title, subtitle)
     pub places: Vec<(String, String, String)>,
+}
+
+pub struct CollectionEntry {
+    pub post: Post,
+    /// What you wrote and Instagram's relative timestamp, for the Comments tab only.
+    pub comment: Option<(String, String)>,
 }
 
 /// A grid of posts opened from search, or your liked posts (More → Your activity).

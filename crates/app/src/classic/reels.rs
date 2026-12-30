@@ -6,7 +6,7 @@ use std::{cell::Cell, collections::{HashMap, HashSet}, rc::Rc, time::{Duration, 
 
 use gpui_kit::{
     AppContext as _, Bounds, Context, ElementId, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, Render, ScrollEvent, StatefulInteractiveElement, Styled, StyledImage as _, Task, Transformation, Window,
+    ParentElement, Pixels, Render, ScrollEvent, ScrollHandle, StatefulInteractiveElement, Styled, StyledImage as _, Task, Transformation, Window,
     base::input::{Input, InputEvent, InputState},
     div, prelude::FluentBuilder, radians,
 };
@@ -842,9 +842,11 @@ impl Render for ReelsView {
     }
 }
 
-/// Explore: a grid of posts and reels picked for you; "Load more" continues it.
+/// Explore: a grid of posts and reels picked for you that continues as you scroll.
 pub struct ExploreView {
     posts: Vec<Post>,
+    scroll: ScrollHandle,
+    next: Option<String>,
     loading: bool,
     tried: bool,
     error: Option<String>,
@@ -853,29 +855,37 @@ pub struct ExploreView {
 
 impl ExploreView {
     pub fn new() -> Self {
-        Self { posts: Vec::new(), loading: false, tried: false, error: None, _load: None }
+        Self { posts: Vec::new(), scroll: ScrollHandle::new(), next: None, loading: false, tried: false, error: None, _load: None }
     }
 
     fn load(&mut self, more: bool, cx: &mut Context<Self>) {
-        if self.loading {
+        if self.loading || (more && self.next.is_none()) {
             return;
         }
+        let after = if more { self.next.clone() } else { None };
         self.loading = true;
         self.tried = true;
         self.error = None;
         let data = cx.global::<Data>().0.clone();
         self._load = Some(cx.spawn(async move |this, cx| {
-            let (posts, err) = cx.background_spawn(async move { net::health::track(|| data.explore(more)) }).await;
+            let request = after.clone();
+            let result = cx.background_spawn(async move { data.explore_page(request.as_deref()) }).await;
             this.update(cx, |v, cx| {
                 crate::classic::data::refresh_users(cx);
                 v.loading = false;
-                v.error = err.filter(|_| posts.is_empty() && v.posts.is_empty());
-                let seen: std::collections::HashSet<u64> = v.posts.iter().map(|p| p.id).collect();
-                v.posts.extend(posts.into_iter().filter(|p| !seen.contains(&p.id)));
+                match result {
+                    Ok(page) => {
+                        v.next = page.next_cursor.filter(|next| Some(next) != after.as_ref());
+                        let mut seen: std::collections::HashSet<u64> = v.posts.iter().map(|p| p.id).collect();
+                        v.posts.extend(page.items.into_iter().filter(|p| seen.insert(p.id)));
+                    }
+                    Err(why) => v.error = Some(why),
+                }
                 cx.notify();
             })
             .ok();
         }));
+        cx.notify();
     }
 }
 
@@ -888,45 +898,41 @@ impl Render for ExploreView {
         // Instagram's Explore: 4 columns of 3:4 tiles on wide windows (up to ~1480 px), 3 below.
         let avail = crate::classic::shell::content_w(window) - 80.;
         let (cols, tile_w, tile_h, grid_w) = crate::classic::profile::grid_dims(avail, if avail.clamp(300., 1480.) >= 1100. { 4 } else { 3 }, 1480.);
-        let posts = self.posts.clone();
-        let explore_loading = posts.is_empty() && self.loading;
+        let posts = &self.posts;
+        let can_page = self.next.is_some() && self.error.is_none();
+        let explore_loading = posts.is_empty() && (self.loading || can_page);
         let explore_body: gpui_kit::AnyElement = if posts.is_empty() {
             if self.loading {
                 crate::classic::widgets::slow_skeleton("explore-skel", window, cx, |cx| crate::classic::profile::grid_skeleton(cols, tile_w, tile_h, cx))
             } else if let Some(why) = self.error.clone() {
-                ui::error_state(why, crate::classic::widgets::retry(cx, |this, cx| this.load(false, cx)), cx)
+                ui::error_state(why, crate::classic::widgets::retry(cx, |this, cx| this.load(this.next.is_some(), cx)), cx)
             } else {
                 ui::empty_state("search", "Nothing to explore", "Check back in a bit.", None, cx)
             }
         } else {
-            let grid = crate::classic::profile::post_grid_cols("explore", &posts, cols, tile_w, tile_h, window, cx);
+            let grid = crate::classic::profile::post_grid_cols("explore", posts, cols, tile_w, tile_h, window, cx);
             div().flex().justify_center().child(grid).into_any_element()
         };
         div()
             .id("explore")
             .size_full()
+            .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .flex()
             .flex_col()
-            .items_center()
-            .child(div().w(px(grid_w)).pt(px(32.)).pb_4().type_style(Type::Title1).text_color(t.text).child("Explore"))
-            .child(ui::ink::feel::reveal("explore-reveal", if explore_loading { 0 } else { 1 }, explore_body, window, cx))
-            .when(!posts.is_empty(), |d| {
-                d.child(
-                    div()
-                        .id("explore-more")
-                        .my_8()
-                        .px_4()
-                        .py_2()
-                        .rounded(radius::LG)
-                        .bg(t.surface2)
-                        .cursor_pointer()
-                        .type_style(Type::CalloutStrong)
-                        .text_color(t.text)
-                        .on_click(cx.listener(|this, _, _, cx| this.load(true, cx)))
-                        .child(if self.loading { "Loading…" } else { "Load more" }),
-                )
-            })
+            .child(div().flex_shrink_0().flex().flex_col().items_center()
+                .child(div().w(px(grid_w)).pt(px(32.)).pb_4().type_style(Type::Title1).text_color(t.text).child("Explore"))
+                .child(ui::ink::feel::reveal("explore-reveal", if explore_loading { 0 } else { 1 }, explore_body, window, cx))
+                .when(can_page && !self.loading, |d| d.child(crate::classic::widgets::next_page_trigger(
+                    self.scroll.clone(), crate::classic::widgets::retry(cx, |this, cx| this.load(true, cx)),
+                )))
+                .when(self.loading && !posts.is_empty(), |d| d.child(crate::classic::widgets::paging_indicator(cx)))
+                .when_some(self.error.clone().filter(|_| !posts.is_empty()), |d, why| d.child(ui::error_state(
+                    why, crate::classic::widgets::retry(cx, |this, cx| this.load(true, cx)), cx,
+                )))
+                .child(div().h(px(32.))),
+            )
     }
 }
 

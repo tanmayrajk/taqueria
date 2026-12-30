@@ -436,6 +436,10 @@ pub struct AppView {
     _health: Option<gpui_kit::Task<()>>,
     /// Why the open collection came back empty.
     collection_err: Option<String>,
+    collection_scroll: gpui_kit::ScrollHandle,
+    collection_next: Option<String>,
+    collection_loading: bool,
+    collection_generation: u64,
     /// A downloaded, verified update: its version, installer and what changed. Shown as a title-bar pill.
     pub(crate) update_ready: Option<(String, std::path::PathBuf, Vec<String>)>,
     /// The "update ready" popup is up; Later hides it and leaves the title-bar pill.
@@ -542,6 +546,10 @@ impl AppView {
             banner: Animated::fade(0.0, Spring::SMOOTH),
             _health: None,
             collection_err: None,
+            collection_scroll: gpui_kit::ScrollHandle::new(),
+            collection_next: None,
+            collection_loading: false,
+            collection_generation: 0,
             suggested: None,
             update_ready: None,
             update_prompt: false,
@@ -663,34 +671,58 @@ impl AppView {
 
     pub fn show_collection(&mut self, key: crate::classic::data::CollectionKey, window: &mut Window, cx: &mut Context<Self>) {
         self.set_panel(None, window, cx);
-        self.collection = Some((key.clone(), None));
+        self.collection = Some((key, None));
+        self.collection_scroll = gpui_kit::ScrollHandle::new();
+        self.collection_next = None;
+        self.collection_loading = false;
+        self.collection_generation += 1;
+        self.my_comments.clear();
         self.appear.snap(0.6);
         self.appear.animate_to(1.0);
         self.select(Section::Collection, cx);
-        self.load_collection(key, cx);
+        self.load_collection(cx);
     }
 
-    fn load_collection(&mut self, key: crate::classic::data::CollectionKey, cx: &mut Context<Self>) {
+    fn load_collection(&mut self, cx: &mut Context<Self>) {
+        let Some((key, posts)) = self.collection.as_ref() else { return };
+        if self.collection_loading || (posts.is_some() && self.collection_next.is_none()) {
+            return;
+        }
+        let key = key.clone();
+        let after = self.collection_next.clone();
+        let generation = self.collection_generation;
         self.collection_err = None;
+        self.collection_loading = true;
         let data = cx.global::<crate::classic::data::Data>().0.clone();
         cx.spawn(async move |this, cx| {
-            let k = key.clone();
-            // Comments carry their text; every other page is just posts.
-            let ((posts, texts), err) = cx
-                .background_spawn(async move {
-                    net::health::track(|| match k {
-                        crate::classic::data::CollectionKey::Commented => data.my_comments().into_iter().map(|(p, text, ago)| (p, (text, ago))).unzip(),
-                        _ => (data.collection(&k), Vec::new()),
-                    })
-                })
-                .await;
+            let request = after.clone();
+            let result = cx.background_spawn(async move { data.collection_page(&key, request.as_deref()) }).await;
             this.update(cx, |a, cx| {
+                if a.collection_generation != generation {
+                    return;
+                }
+                a.collection_loading = false;
                 crate::classic::data::refresh_users(cx);
-                if let Some((shown, slot)) = a.collection.as_mut().filter(|(shown, _)| *shown == key) {
-                    let _ = shown;
-                    a.collection_err = err.filter(|_| posts.is_empty());
-                    *slot = Some(posts);
-                    a.my_comments = texts;
+                let Some((_, slot)) = &mut a.collection else { return };
+                match result {
+                    Ok(page) => {
+                        let posts = slot.get_or_insert_with(Vec::new);
+                        let mut seen: std::collections::HashSet<_> = if a.my_comments.is_empty() {
+                            posts.iter().map(|p| (p.id, None)).collect()
+                        } else {
+                            posts.iter().zip(&a.my_comments).map(|(p, comment)| (p.id, Some(comment.clone()))).collect()
+                        };
+                        for row in page.items {
+                            if seen.insert((row.post.id, row.comment.clone())) {
+                                posts.push(row.post);
+                                if let Some(comment) = row.comment {
+                                    a.my_comments.push(comment);
+                                }
+                            }
+                        }
+                        a.collection_next = page.next_cursor.filter(|next| Some(next) != after.as_ref());
+                    }
+                    Err(why) => a.collection_err = Some(why),
                 }
                 cx.notify();
             })
@@ -777,23 +809,13 @@ impl AppView {
         let t = theme(cx).clone();
         let Some((key, posts)) = self.collection.clone() else { return div().into_any_element() };
         let (cols, tile_w, tile_h, grid_w) = crate::classic::profile::grid_dims(content_w(window) - 40., 3, 935.);
+        let can_page = self.collection_next.is_some() && self.collection_err.is_none();
+        let has_posts = posts.as_ref().is_some_and(|p| !p.is_empty());
+        let body_loading = !has_posts && (self.collection_loading || can_page);
         let body = match &posts {
-            None => crate::classic::widgets::slow_skeleton("collection-skel", window, cx, |cx| crate::classic::profile::grid_skeleton(cols, tile_w, tile_h, cx)),
-            Some(p) if p.is_empty() => match self.collection_err.clone() {
-                Some(why) => {
-                    let key = key.clone();
-                    ui::error_state(
-                    why,
-                    crate::classic::widgets::retry(cx, move |this, cx| {
-                        if let Some((_, slot)) = this.collection.as_mut() {
-                            *slot = None;
-                        }
-                        this.load_collection(key.clone(), cx);
-                        cx.notify();
-                    }),
-                    cx,
-                )
-                }
+            _ if body_loading => crate::classic::widgets::slow_skeleton("collection-skel", window, cx, |cx| crate::classic::profile::grid_skeleton(cols, tile_w, tile_h, cx)),
+            _ if !has_posts => match self.collection_err.clone() {
+                Some(why) => ui::error_state(why, crate::classic::widgets::retry(cx, |this, cx| this.load_collection(cx)), cx),
                 None => ui::empty_state("bookmark", "No posts here", "", None, cx),
             },
             // Your comments: the post's thumbnail, what you wrote, whose post and when.
@@ -828,8 +850,8 @@ impl AppView {
                 let grid = crate::classic::profile::post_grid_cols("collection", p, cols, tile_w, tile_h, window, cx);
                 crate::classic::widgets::fade_in("collection-grid", div().flex().justify_center().child(grid), window, cx)
             }
+            None => div().into_any_element(),
         };
-        let body_loading = posts.is_none();
         let body = ui::ink::feel::reveal("collection-reveal", if body_loading { 0 } else { 1 }, body, window, cx);
         // Your activity: Likes and Comments, like Instagram's own page.
         let activity = matches!(key, crate::classic::data::CollectionKey::Liked | crate::classic::data::CollectionKey::Commented);
@@ -850,10 +872,8 @@ impl AppView {
             crate::classic::data::CollectionKey::Commented => format!("{} of your comments", p.len()),
             _ => format!("Top {} posts", p.len()),
         });
-        div()
-            .id("collection")
-            .size_full()
-            .overflow_y_scroll()
+        let content = div()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .items_center()
@@ -877,6 +897,31 @@ impl AppView {
                     .when_some(count, |d, c| d.child(div().type_style(Type::Callout).text_color(t.text_secondary).child(c))),
             )
             .child(body)
+            .when(can_page && !self.collection_loading, |d| {
+                let generation = self.collection_generation;
+                d.child(crate::classic::widgets::next_page_trigger(
+                    self.collection_scroll.clone(),
+                    crate::classic::widgets::retry(cx, move |this, cx| {
+                        if this.section == Section::Collection && this.collection_generation == generation {
+                            this.load_collection(cx);
+                        }
+                    }),
+                ))
+            })
+            .when(has_posts && self.collection_loading, |d| d.child(crate::classic::widgets::paging_indicator(cx)))
+            .when_some(self.collection_err.clone().filter(|_| has_posts), |d, why| d.child(ui::error_state(
+                why, crate::classic::widgets::retry(cx, |this, cx| this.load_collection(cx)), cx,
+            )))
+            .child(div().h(px(32.)));
+        div()
+            .id("collection")
+            .size_full()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.collection_scroll)
+            .flex()
+            .flex_col()
+            .child(content)
             .into_any_element()
     }
 

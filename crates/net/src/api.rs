@@ -1130,25 +1130,38 @@ impl Client {
         self.activity_screen_raw("liked_media_screen")
     }
 
-    /// Your liked posts, newest first (the first page Instagram's Likes screen shows), as thin posts:
-    /// id, shortcode and a 240 px thumbnail. Opening one loads the rest.
-    pub fn liked(&self) -> Result<Vec<Post>, String> {
-        let v = self.liked_raw()?;
-        let mut out = Vec::new();
-        strings(&v, &mut |s| out.extend(parse_liked_bloks(s)));
-        let mut seen = std::collections::HashSet::new();
-        out.retain(|p: &Post| seen.insert(p.id.clone()));
-        Ok(out)
+    fn activity_page_raw(&self, screen: &str, action: &str, after: Option<&str>) -> Result<Value, String> {
+        let Some(params) = after else { return self.activity_screen_raw(screen) };
+        let bkv = self.tokens()?.bloks_version().ok_or("no Bloks version on the home page")?;
+        self.comet_post(&format!("/async/wbloks/fetch/?appid=com.instagram.privacy.activity_center.{action}&type=action&__bkv={bkv}"), &[("params", params)])
     }
 
-    /// Your comments, newest first (the first page of Instagram's "Your activity → Comments").
-    pub fn my_comments(&self) -> Result<Vec<MyComment>, String> {
-        let v = self.activity_screen_raw("comments_screen")?;
-        let mut out = Vec::new();
-        strings(&v, &mut |s| out.extend(parse_comments_bloks(s)));
+    pub fn liked(&self) -> Result<Vec<Post>, String> {
+        self.liked_page(None).map(|p| p.items)
+    }
+
+    /// Your liked posts, newest first, as thin posts. Opening one loads the rest.
+    pub fn liked_page(&self, after: Option<&str>) -> Result<Page<Post>, String> {
+        let v = self.activity_page_raw("liked_media_screen", "liked_next", after)?;
+        let mut items = Vec::new();
+        strings(&v, &mut |s| items.extend(parse_liked_bloks(s)));
         let mut seen = std::collections::HashSet::new();
-        out.retain(|c: &MyComment| seen.insert((c.post.id.clone(), c.text.clone(), c.ago.clone())));
-        Ok(out)
+        items.retain(|p: &Post| seen.insert(p.id.clone()));
+        Ok(Page { items, next_cursor: activity_next(&v, "liked_next") })
+    }
+
+    pub fn my_comments(&self) -> Result<Vec<MyComment>, String> {
+        self.my_comments_page(None).map(|p| p.items)
+    }
+
+    /// Your comments, newest first, with the post each comment was left on.
+    pub fn my_comments_page(&self, after: Option<&str>) -> Result<Page<MyComment>, String> {
+        let v = self.activity_page_raw("comments_screen", "comments_next", after)?;
+        let mut items = Vec::new();
+        strings(&v, &mut |s| items.extend(parse_comments_bloks(s)));
+        let mut seen = std::collections::HashSet::new();
+        items.retain(|c: &MyComment| seen.insert((c.post.id.clone(), c.text.clone(), c.ago.clone())));
+        Ok(Page { items, next_cursor: activity_next(&v, "comments_next") })
     }
 
     /// Every archived story day's reel id (`archiveDay:…`), newest first, at most `limit`.
@@ -1644,6 +1657,55 @@ fn thin_post(id: &str, code: &str, image: &str, username: &str) -> Option<Post> 
         .then(|| json!({"id": id, "pk": pk, "code": code, "user": {"username": username}, "image_versions2": {"candidates": [{"url": image, "width": 240, "height": 240}]}}))
         .as_ref()
         .and_then(parse_post)
+}
+
+/// Extract the server-supplied next-page action arguments. The action appears more than
+/// once in the layout; its first complete set of literal arguments is enough.
+fn activity_next(v: &Value, action: &str) -> Option<String> {
+    fn arguments(tail: &str) -> Option<String> {
+        let fields = r#""page_size", "activity_center_params", "cursor", "container_id", "element_id""#;
+        let (_, tail) = tail.split_once(fields)?;
+        let (_, values) = tail.split_once('(')?;
+        let (_, mut tail) = values.split_once(',')?;
+        let mut params = serde_json::Map::new();
+        for field in ["page_size", "activity_center_params", "cursor", "container_id", "element_id"] {
+            let mut values = serde_json::Deserializer::from_str(tail).into_iter::<String>();
+            let value = values.next()?.ok()?;
+            tail = tail.get(values.byte_offset()..)?.trim_start();
+            params.insert(field.into(), Value::String(value));
+            if field != "element_id" {
+                tail = tail.strip_prefix(',')?;
+            }
+        }
+        if !tail.starts_with(')') || params["cursor"].as_str()?.is_empty() {
+            return None;
+        }
+        Some(Value::Object(params).to_string())
+    }
+    let marker = format!("\"com.instagram.privacy.activity_center.{action}\"");
+    let mut next = None;
+    strings(v, &mut |s| {
+        if next.is_none() {
+            next = s.split(&marker).skip(1).find_map(arguments);
+        }
+    });
+    next
+}
+
+#[cfg(test)]
+#[test]
+fn activity_next_reuses_only_the_requested_action_arguments() {
+    let action = |name: &str, cursor: &str| format!(
+        r#"(dmi, "com.instagram.privacy.activity_center.{name}", (f4i, (dkc, "page_size", "activity_center_params", "cursor", "container_id", "element_id"), (dkc, "9", "{{\"filter\":\"all\"}}", "{cursor}", "12", "34")))"#,
+    );
+    let v = json!({"layout": [action("comments_next", "other"), action("liked_next", "opaque-token+/=")]});
+    let params: Value = serde_json::from_str(&activity_next(&v, "liked_next").unwrap()).unwrap();
+    assert_eq!(params, json!({
+        "page_size": "9", "activity_center_params": r#"{"filter":"all"}"#,
+        "cursor": "opaque-token+/=", "container_id": "12", "element_id": "34",
+    }));
+    assert!(activity_next(&v, "missing_action").is_none());
+    assert!(activity_next(&json!({"layout": action("liked_next", "")}), "liked_next").is_none());
 }
 
 /// Liked posts on the Likes screen (`media_id`, `media_code`, `media_image_url`).

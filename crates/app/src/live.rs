@@ -52,7 +52,6 @@ struct Registry {
     /// Lumen message id → shared post's media id (forwarding shares).
     shares: HashMap<u64, String>,
     reels_cursor: Option<String>,
-    explore_cursor: Option<String>,
     /// Lumen message id → Instagram message id (reactions).
     msgs: HashMap<u64, String>,
     message_pins: HashMap<u64, Vec<api::PinnedMessage>>,
@@ -435,16 +434,6 @@ impl InstagramDataSource {
         ids.iter().map(|id| (id.clone(), reg.notes.get(id).and_then(|(_, n)| n.clone()))).collect()
     }
 
-    fn posts_or_log(&self, what: &str, r: Result<Vec<api::Post>, String>) -> Vec<Post> {
-        match r {
-            Ok(p) => p.iter().filter_map(|p| self.post(p)).collect(),
-            Err(e) => {
-                eprintln!("[live] {what}: {e}");
-                Vec::new()
-            }
-        }
-    }
-
     fn feed_page(&self, cursor: Option<&str>) -> Result<Vec<Post>, String> {
         let raw = self.client.feed_raw(cursor)?;
         let page = api::parse_feed(&raw);
@@ -760,14 +749,6 @@ impl DataSource for InstagramDataSource {
     }
 
 
-    fn my_comments(&self) -> Vec<(Post, String, String)> {
-        let rows = self.client.my_comments().unwrap_or_else(|e| {
-            eprintln!("[live] my comments: {e}");
-            Vec::new()
-        });
-        rows.iter().filter_map(|c| Some((self.post(&c.post)?, c.text.clone(), c.ago.clone()))).collect()
-    }
-
     fn typing_match(&self, thread: &str, sender: &str) -> Option<(u64, u64)> {
         let reg = self.reg.lock().unwrap();
         let t = *reg.ig_threads.get(thread)?;
@@ -962,14 +943,23 @@ impl DataSource for InstagramDataSource {
         SearchHits { users: r.users.iter().map(|u| reg.user_ref(u)).collect(), hashtags: r.hashtags, places: r.places }
     }
 
-    fn collection(&self, key: &CollectionKey) -> Vec<Post> {
-        let r = match key {
-            CollectionKey::Hashtag(tag) => self.client.keyword_posts(&format!("#{tag}")),
-            CollectionKey::Place { id, .. } => self.client.location_posts(id),
-            CollectionKey::Liked => self.client.liked(),
-            CollectionKey::Commented => return self.my_comments().into_iter().map(|(p, ..)| p).collect(),
+    fn collection_page(&self, key: &CollectionKey, after: Option<&str>) -> Result<api::Page<crate::data::CollectionEntry>, String> {
+        use crate::data::CollectionEntry;
+        let page = match key {
+            CollectionKey::Hashtag(tag) => api::Page { items: self.client.keyword_posts(&format!("#{tag}"))?, next_cursor: None },
+            CollectionKey::Place { id, .. } => api::Page { items: self.client.location_posts(id)?, next_cursor: None },
+            CollectionKey::Liked => self.client.liked_page(after)?,
+            CollectionKey::Commented => {
+                let page = self.client.my_comments_page(after)?;
+                let items = page.items.into_iter().filter_map(|c| Some(CollectionEntry {
+                    post: self.post(&c.post)?,
+                    comment: Some((c.text, c.ago)),
+                })).collect();
+                return Ok(api::Page { items, next_cursor: page.next_cursor });
+            }
         };
-        self.posts_or_log("collection", r)
+        let items = page.items.iter().filter_map(|p| Some(CollectionEntry { post: self.post(p)?, comment: None })).collect();
+        Ok(api::Page { items, next_cursor: page.next_cursor })
     }
 
     fn gifs(&self, query: &str, stickers: bool) -> Vec<GifItem> {
@@ -1064,25 +1054,14 @@ impl DataSource for InstagramDataSource {
         }
     }
 
-    fn explore(&self, more: bool) -> Vec<Post> {
-        let after = if more { self.reg.lock().unwrap().explore_cursor.clone() } else { None };
-        if more && after.is_none() {
-            return Vec::new();
-        }
-        match self.client.explore(after.as_deref()) {
-            Ok(p) => {
-                self.reg.lock().unwrap().explore_cursor = p.next_cursor.clone();
-                p.items.iter().filter_map(|x| self.post(x)).collect()
-            }
-            Err(e) => {
-                eprintln!("[live] explore: {e}");
-                Vec::new()
-            }
-        }
+    fn explore_page(&self, after: Option<&str>) -> Result<api::Page<Post>, String> {
+        let page = self.client.explore(after)?;
+        Ok(api::Page { items: page.items.iter().filter_map(|p| self.post(p)).collect(), next_cursor: page.next_cursor })
     }
 
-    fn saved(&self, collection: Option<&str>) -> Vec<Post> {
-        self.posts_or_log("saved", self.client.saved(collection))
+    fn saved_page(&self, collection: Option<&str>, after: Option<&str>) -> Result<api::Page<Post>, String> {
+        let page = self.client.saved_page(collection, after)?;
+        Ok(api::Page { items: page.items.iter().filter_map(|p| self.post(p)).collect(), next_cursor: page.next_cursor })
     }
 
     fn collections(&self) -> Vec<SavedCollection> {

@@ -374,16 +374,35 @@ enum Row {
     Cells(Vec<usize>),
 }
 
+/// Extra keywords matching `niri-emoji-picker` for emoji that shortcodes miss.
+fn extra_keywords(text: &str) -> &'static str {
+    let base = text.chars().next().and_then(|c| names().get(&c)).copied().unwrap_or("");
+    if text == "🫩" {
+        "exhausted tired fatigued sleepy weary baggy eyes eyebags"
+    } else {
+        base
+    }
+}
+
+/// All standard GitHub/Discord/Slack shortcodes for an emoji (via the `emojis` crate).
+fn crate_shortcodes(text: &str) -> impl Iterator<Item = &'static str> {
+    emojis::get(text).into_iter().flat_map(|e| e.shortcodes())
+}
+
 /// Rows for a query (every group when empty), and the emoji in order.
 fn rows(q: &str) -> (Vec<Row>, Vec<usize>) {
-    let words: Vec<&str> = q.split_whitespace().collect();
-    let names = names();
+    let q_norm = q.replace('_', " ");
+    let words: Vec<&str> = q_norm.split_whitespace().collect();
     let hit = |it: &Item| {
         if words.is_empty() {
             return true;
         }
-        let extra = it.text.chars().next().and_then(|c| names.get(&c)).copied().unwrap_or("");
-        let hay = format!("{} {} {}", it.name, extra, GROUPS[it.group].1.to_lowercase());
+        let extra = extra_keywords(&it.text);
+        let mut hay = format!("{} {} {}", it.name, extra, GROUPS[it.group].1.to_lowercase());
+        for sc in crate_shortcodes(&it.text) {
+            hay.push(' ');
+            hay.push_str(&sc.replace('_', " "));
+        }
         words.iter().all(|w| hay.contains(w))
     };
     let (mut rows, mut flat) = (Vec::new(), Vec::new());
@@ -439,39 +458,56 @@ pub fn shortcode(name: &str) -> String {
 }
 
 /// Emoji matching a typed `:query` (without the leading `:`), best matches first.
-/// Uses the saved skin tone when the emoji has one.
+/// Matches standard GitHub/Discord/Slack shortcodes (`emojis` crate, e.g. `:sob:` -> 😭),
+/// Unicode names, and local keyword aliases, applying the saved skin tone when available.
 pub fn search_shortcodes(query: &str, limit: usize) -> Vec<(String, String)> {
     let q = query.trim().to_ascii_lowercase().replace('-', "_");
     if q.is_empty() {
         return Vec::new();
     }
     let tone = crate::settings::emoji_tone();
-    let kw_map = names();
     let mut matches: Vec<(u8, usize, String, String)> = Vec::new();
     let mut seen = HashSet::new();
     for it in items() {
-        let code = shortcode(it.name);
-        if code.is_empty() {
-            continue;
-        }
-        let extra = it.text.chars().next().and_then(|c| kw_map.get(&c)).copied().unwrap_or("");
-        let rank = if code == q {
-            Some(0)
-        } else if code.starts_with(&q) {
-            Some(1)
-        } else if extra.split_whitespace().any(|w| w == q) {
-            Some(2)
-        } else if extra.split_whitespace().any(|w| w.starts_with(&q)) {
-            Some(3)
-        } else if code.contains(&q) {
-            Some(4)
-        } else {
-            None
+        let name_code = shortcode(it.name);
+        let mut best: Option<(u8, String)> = None;
+        let mut consider = |rank: u8, label: &str| {
+            if best.as_ref().is_none_or(|(r, _)| rank < *r) {
+                best = Some((rank, label.to_owned()));
+            }
         };
-        if let Some(rank) = rank {
+        for sc in crate_shortcodes(&it.text) {
+            let sc_norm = sc.to_ascii_lowercase();
+            if sc_norm == q {
+                consider(0, sc);
+            } else if sc_norm.starts_with(&q) {
+                consider(2, sc);
+            } else if sc_norm.contains(&q) {
+                consider(6, sc);
+            }
+        }
+        if !name_code.is_empty() {
+            if name_code == q {
+                consider(1, &name_code);
+            } else if name_code.starts_with(&q) {
+                consider(3, &name_code);
+            } else if name_code.contains(&q) {
+                consider(6, &name_code);
+            }
+        }
+        let extra = extra_keywords(&it.text);
+        if !extra.is_empty() {
+            let display = crate_shortcodes(&it.text).next().map(str::to_owned).unwrap_or_else(|| name_code.clone());
+            if extra.split_whitespace().any(|w| w == q) {
+                consider(4, &display);
+            } else if extra.split_whitespace().any(|w| w.starts_with(&q)) {
+                consider(5, &display);
+            }
+        }
+        if let Some((rank, label)) = best {
             let emoji = shown(it, tone).to_owned();
-            if seen.insert(emoji.clone()) {
-                matches.push((rank, code.len(), code, emoji));
+            if !label.is_empty() && seen.insert(emoji.clone()) {
+                matches.push((rank, label.len(), label, emoji));
             }
         }
     }
@@ -486,16 +522,23 @@ pub fn exact_shortcode(query: &str) -> Option<String> {
         return None;
     }
     let tone = crate::settings::emoji_tone();
-    let kw_map = names();
-    // Exact Unicode shortcode match first, then unique-first keyword match.
+    // 1. Standard GitHub/Discord/Slack shortcode (e.g. :sob: -> 😭, :thumbsup: -> 👍)
+    if let Some(e) = emojis::get_by_shortcode(&q) {
+        let s = e.as_str();
+        if let Some(it) = items().iter().find(|it| it.text == s) {
+            return Some(shown(it, tone).to_owned());
+        }
+        return Some(s.to_owned());
+    }
+    // 2. Exact Unicode name shortcode (e.g. :loudly_crying_face: -> 😭)
     for it in items() {
         if shortcode(it.name) == q {
             return Some(shown(it, tone).to_owned());
         }
     }
+    // 3. Extra keyword alias (e.g. :exhausted: -> 🫩)
     for it in items() {
-        let extra = it.text.chars().next().and_then(|c| kw_map.get(&c)).copied().unwrap_or("");
-        if extra.split_whitespace().any(|w| w == q) {
+        if extra_keywords(&it.text).split_whitespace().any(|w| w == q) {
             return Some(shown(it, tone).to_owned());
         }
     }
@@ -756,5 +799,11 @@ mod tests {
         assert_eq!(super::exact_shortcode("not_an_emoji_xyz"), None);
         let hits = super::search_shortcodes("fir", 5);
         assert_eq!(hits.first().map(|(c, _)| c.as_str()), Some("fire"));
+        // Shortcodes matching niri-emoji-picker (`emojis` crate + 🫩 aliases)
+        assert_eq!(super::exact_shortcode("sob").as_deref(), Some("😭"));
+        assert_eq!(super::search_shortcodes("sob", 5).first().map(|(c, e)| (c.as_str(), e.as_str())), Some(("sob", "😭")));
+        assert!(super::rows("sob").1.iter().any(|&i| super::items()[i].text == "😭"));
+        assert_eq!(super::exact_shortcode("rofl").as_deref(), Some("🤣"));
+        assert_eq!(super::exact_shortcode("exhausted").as_deref(), Some("🫩"));
     }
 }

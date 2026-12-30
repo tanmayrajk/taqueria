@@ -73,7 +73,7 @@ impl MessagesView {
             .gap(px(4.))
             .when(self.split_drag.is_some(), |d| d.cursor_col_resize())
             .when(crate::classic::call::resizing(cx), |d| d.cursor_row_resize())
-            .on_mouse_move(cx.listener(move |this, e: &gpui_kit::MouseMoveEvent, window, cx| {
+            .on_mouse_move(cx.listener(move |this, e: &gpui_kit::MouseMoveEvent, _, cx| {
                 if crate::classic::call::resizing(cx) {
                     crate::classic::call::resize_to(e.position.y.as_f32() / zoom, e.pressed_button == Some(MouseButton::Left), cx);
                 }
@@ -85,19 +85,16 @@ impl MessagesView {
                         this.inbox_w = (w0 + e.position.x.as_f32() / zoom - x0).clamp(LIST_MIN, list_max);
                     }
                     cx.notify();
-                } else {
-                    this.move_reply_drag(e, window, cx);
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
+                cx.listener(|this, _, _, cx| {
                     crate::classic::call::resize_to(0., false, cx);
                     if this.split_drag.take().is_some() {
                         crate::classic::settings::save_inbox_w(this.inbox_w);
                         cx.notify();
                     }
-                    this.finish_reply_drag(window, cx);
                 }),
             )
             .child(column)

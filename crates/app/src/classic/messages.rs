@@ -79,6 +79,9 @@ pub(crate) struct Pane {
     pub(crate) flash: Option<u64>,
     /// Row hovered for the React · Reply · More actions, and their appearance.
     pub(crate) hovered: Option<usize>,
+    /// When the current row hover started (shows the quick-like heart after 670 ms).
+    pub(crate) hover_at: Option<std::time::Instant>,
+    pub(crate) hover_task: Option<Task<()>>,
     pub(crate) bar: Animated<f32>,
     /// Row whose full emoji picker ("+" on the reaction bar) is open.
     pub(crate) full_picker: Option<usize>,
@@ -148,6 +151,8 @@ impl Pane {
             scroll: None,
             flash: None,
             hovered: None,
+            hover_at: None,
+            hover_task: None,
             bar: Animated::fade(0.0, Spring::SNAPPY),
             picker: None,
             pick: Animated::fade(0.0, Spring::MORPH),
@@ -175,6 +180,12 @@ impl Pane {
             unread_from: None,
             load_err: None,
         }
+    }
+
+    pub(crate) fn clear_hover(&mut self) {
+        self.hovered = None;
+        self.hover_at = None;
+        self.hover_task = None;
     }
 
     pub(crate) fn open_menu(&mut self, row_ix: usize, pos: Option<gpui_kit::Point<gpui_kit::Pixels>>) {
@@ -255,7 +266,8 @@ impl Pane {
         self.messages = older;
         self.older_cursor = next;
         // Row indices all shift: close anything pinned to one.
-        (self.hovered, self.picker, self.full_picker, self.reactors_open) = (None, None, None, None);
+        self.clear_hover();
+        (self.picker, self.full_picker, self.reactors_open) = (None, None, None);
         self.clear_menu();
         self.rebuild_rows();
         // The old rows keep their order at the end; everything above them is new.
@@ -441,27 +453,25 @@ impl MessagesView {
 // listener): attach a copied image or files, else paste the text.
 gpui_kit::actions!(messages, [PasteMedia]);
 
-/// Slide-right-to-reply gesture thresholds (logical px).
-const REPLY_DRAG_DEADZONE: f32 = 6.0;
-const REPLY_DRAG_TRIGGER: f32 = 44.0;
-const REPLY_DRAG_MAX: f32 = 68.0;
+/// Hover delay before showing the Telegram-style quick-like heart badge on a message.
+const HOVER_HEART_DELAY: Duration = Duration::from_millis(670);
 
-fn reply_drag_offset(dx: f32) -> f32 {
-    let d = (dx - REPLY_DRAG_DEADZONE).max(0.0);
-    let offset = if d <= REPLY_DRAG_TRIGGER {
-        d
-    } else {
-        REPLY_DRAG_TRIGGER + (d - REPLY_DRAG_TRIGGER) * 0.35
-    };
-    offset.min(REPLY_DRAG_MAX)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DoubleClickAction {
+    None,
+    AddHeart,
+    Remove(char),
 }
 
-pub(crate) struct ReplyDrag {
-    pub(crate) message_id: u64,
-    pub(crate) msg_ix: usize,
-    pub(crate) reply_name: SharedString,
-    pub(crate) start_x: f32,
-    pub(crate) offset: f32,
+fn double_click_action(existing: Option<char>, allow_like: bool, allow_unlike: bool) -> DoubleClickAction {
+    if !allow_like {
+        return DoubleClickAction::None;
+    }
+    match existing {
+        Some(emoji) if allow_unlike => DoubleClickAction::Remove(emoji),
+        Some(_) => DoubleClickAction::None,
+        None => DoubleClickAction::AddHeart,
+    }
 }
 
 /// Detect an open `:query` shortcode right before `cursor`, skipping times (`12:30`) and URLs (`https://`).
@@ -542,8 +552,6 @@ pub struct MessagesView {
     pub(crate) reply_to: Option<SharedString>,
     /// The message being replied to (sent with Instagram's reply link).
     pub(crate) reply_msg: Option<Message>,
-    /// Slide-right-to-reply drag in progress.
-    pub(crate) reply_drag: Option<ReplyDrag>,
     /// In-flight media / GIF / voice uploads shown above the composer.
     pub(crate) sending_uploads: Vec<SendingUpload>,
     next_upload_id: u64,
@@ -896,7 +904,6 @@ impl MessagesView {
             mute: HashMap::new(),
             reply_to: None,
             reply_msg: None,
-            reply_drag: None,
             sending_uploads: Vec::new(),
             next_upload_id: 0,
             request_threads: None,
@@ -1039,7 +1046,6 @@ impl MessagesView {
             self.leaving = Some((old, fade));
         }
         self.reply_to = None;
-        self.reply_drag = None;
         let mut pane = Pane::new(thread.clone());
         pane.appear.animate_to(1.0);
         // Seen recently: show it right away, where you left it, while it refreshes below.
@@ -1846,7 +1852,6 @@ impl MessagesView {
         self.editing = Some(mid);
         self.reply_to = None;
         self.reply_msg = None;
-        self.reply_drag = None;
         self.composer.update(cx, |c, cx| {
             c.set_value(text, window, cx);
             c.focus(window, cx);
@@ -3361,11 +3366,20 @@ impl MessagesView {
         );
     }
 
-    /// Double-click a bubble: ❤ (like Instagram; a second double-click keeps it).
-    pub(crate) fn heart(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let has = self.pane.as_ref().and_then(|p| p.messages.get(ix)).is_some_and(|m| m.reactors.iter().zip(&m.reactions).any(|(u, e)| *u == 0 && *e == '❤'));
-        if !has {
-            self.react(ix, '❤', cx);
+    /// Double-click a bubble: ❤ or remove your reaction depending on message gesture settings.
+    pub(crate) fn double_click_heart(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let existing = self.pane.as_ref().and_then(|p| p.messages.get(ix)).and_then(|m| {
+            let pos = m.reactors.iter().position(|u| *u == 0)?;
+            m.reactions.get(pos).copied()
+        });
+        match double_click_action(
+            existing,
+            crate::classic::settings::double_click_like(),
+            crate::classic::settings::double_click_unlike(),
+        ) {
+            DoubleClickAction::None => {}
+            DoubleClickAction::AddHeart => self.react(ix, '❤', cx),
+            DoubleClickAction::Remove(emoji) => self.react(ix, emoji, cx),
         }
     }
 
@@ -3566,30 +3580,6 @@ impl MessagesView {
         cx.notify();
     }
 
-    pub(crate) fn move_reply_drag(&mut self, e: &gpui_kit::MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(drag) = self.reply_drag.as_mut() else { return };
-        if e.pressed_button != Some(MouseButton::Left) {
-            self.finish_reply_drag(window, cx);
-            return;
-        }
-        let dx = e.position.x.as_f32() / ui::zoom::zoom() - drag.start_x;
-        let offset = reply_drag_offset(dx);
-        if (offset - drag.offset).abs() > 0.25 {
-            drag.offset = offset;
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn finish_reply_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(drag) = self.reply_drag.take() else { return false };
-        if drag.offset >= REPLY_DRAG_TRIGGER {
-            self.begin_reply(drag.msg_ix, drag.reply_name, window, cx);
-        } else if drag.offset > 0.0 {
-            cx.notify();
-        }
-        true
-    }
-
     pub(crate) fn render_row(&mut self, row_ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // Near the top: fetch the page above before you reach it.
         if row_ix < 6 {
@@ -3752,6 +3742,8 @@ impl MessagesView {
         let menu_open = p.menu == Some(row_ix) && p.menu_p.value() > 0.01;
         let menu_active = p.menu == Some(row_ix) && p.menu_p.target() > 0.0;
         let ma = if p.menu == Some(row_ix) { p.menu_p.value() } else { 0.0 };
+        let any_picker_open = p.picker == Some(row_ix) || p.full_picker == Some(row_ix);
+        let hover_long = p.hovered == Some(row_ix) && p.hover_at.is_some_and(|at| at.elapsed() >= HOVER_HEART_DELAY);
         let actions = if menu_open { 1.0 } else if p.hovered == Some(row_ix) { p.bar.value() } else { 0.0 };
         let failed = p.failed.contains(&m.id);
         let bar = if p.picker == Some(row_ix) { p.pick.value() } else { 0.0 };
@@ -4616,20 +4608,48 @@ impl MessagesView {
                 })))
                 .children(more_menu)
         });
-        let drag_offset = self.reply_drag.as_ref().filter(|d| d.message_id == m.id).map_or(0.0, |d| d.offset);
-        let drag_ready = drag_offset >= REPLY_DRAG_TRIGGER;
-        let drag_progress = (drag_offset / REPLY_DRAG_TRIGGER).clamp(0.0, 1.0);
-        let drag_msg_id = m.id;
-        let drag_reply_name: SharedString = if mine { "yourself".into() } else { sender_name.clone().into() };
-        let (before, after) = if drag_offset > 0.0 {
-            (None, None)
-        } else if mine {
+        let middle_reply_name: SharedString = if mine { "yourself".into() } else { sender_name.clone().into() };
+        let (before, after) = if mine {
             (hover_actions, None)
         } else {
             (None, hover_actions)
         };
         let sending = mine && !failed && p.in_flight.contains(&m.id);
         let reacted = !m.reactions.is_empty();
+        let already_hearted = m.reactors.iter().zip(&m.reactions).any(|(u, e)| *u == 0 && *e == '❤');
+        let hover_heart = (hover_long
+            && !menu_open
+            && !any_picker_open
+            && !reactors_open
+            && !sending
+            && !failed
+            && m.id <= LOCAL_IDS
+            && !(mine && reacted))
+            .then(|| {
+                div()
+                    .id("hover-heart")
+                    .cursor_pointer()
+                    .occlude()
+                    .absolute()
+                    .right(px(-8.))
+                    .bottom(px(-6.))
+                    .size(px(24.))
+                    .rounded(radius::FULL)
+                    .bg(t.surface3)
+                    .border_1()
+                    .border_color(t.border_subtle)
+                    .shadow(t.e2())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|s| s.bg(t.surface4))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.react(ix, '❤', cx);
+                    }))
+                    .child(ui::icon(if already_hearted { "heart-fill" } else { "heart" }, 13., t.heart))
+            });
 
         div()
             .id(ElementId::Integer(m.id))
@@ -4647,12 +4667,29 @@ impl MessagesView {
             .opacity(1.0 - flight * 0.8)
             .on_hover(cx.listener(move |this, h: &bool, _, cx| {
                 let Some(p) = this.pane.as_mut() else { return };
-                if *h && p.hovered != Some(row_ix) {
-                    p.hovered = Some(row_ix);
-                    p.bar.snap(0.0);
+                if *h {
+                    let fresh_row = p.hovered != Some(row_ix);
+                    if fresh_row {
+                        p.hovered = Some(row_ix);
+                        p.bar.snap(0.0);
+                    }
                     p.bar.animate_to(1.0);
+                    if fresh_row || p.hover_at.is_none() {
+                        p.hover_at = Some(std::time::Instant::now());
+                        let tid = p.thread.id;
+                        p.hover_task = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(HOVER_HEART_DELAY).await;
+                            let _ = this.update(cx, |v, cx| {
+                                if v.pane.as_ref().is_some_and(|p| p.thread.id == tid && p.hovered == Some(row_ix) && p.hover_at.is_some()) {
+                                    cx.notify();
+                                }
+                            });
+                        }));
+                    }
                     cx.notify();
-                } else if !*h && p.hovered == Some(row_ix) {
+                } else if p.hovered == Some(row_ix) {
+                    p.hover_at = None;
+                    p.hover_task = None;
                     p.bar.animate_to(0.0);
                     cx.notify();
                 }
@@ -4709,35 +4746,9 @@ impl MessagesView {
                     // or reply quote above it, which pulled them off-center).
                     .child(
                         div()
-                            .relative()
-                            .left(px(drag_offset))
                             .flex()
                             .flex_row()
                             .items_center()
-                            .when(drag_offset > 0.0, |d| {
-                                let icon_size = 13.0 + drag_progress * 2.0 + if drag_ready { 1.0 } else { 0.0 };
-                                let disc = 24.0 + drag_progress * 4.0;
-                                d.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(-36.))
-                                        .top_0()
-                                        .bottom_0()
-                                        .flex()
-                                        .items_center()
-                                        .opacity(drag_progress)
-                                        .child(
-                                            div()
-                                                .size(px(disc))
-                                                .rounded(radius::FULL)
-                                                .bg(if drag_ready { t.accent } else { t.surface2 })
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(ui::icon("reply", icon_size, if drag_ready { gpui_kit::white() } else { t.text_secondary })),
-                                        ),
-                                )
-                            })
                             .children(before)
                             .child(
                                 div()
@@ -4745,14 +4756,11 @@ impl MessagesView {
                                     .relative()
                                     // The Ctrl+F match on screen.
                                     .when(hit, |d| d.rounded(radius::BUBBLE).border_2().border_color(t.accent))
-                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &gpui_kit::MouseDownEvent, _, _| {
-                                        this.reply_drag = Some(ReplyDrag {
-                                            message_id: drag_msg_id,
-                                            msg_ix: ix,
-                                            reply_name: drag_reply_name.clone(),
-                                            start_x: e.position.x.as_f32() / ui::zoom::zoom(),
-                                            offset: 0.0,
-                                        });
+                                    .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, window, cx| {
+                                        if crate::classic::settings::middle_click_reply() {
+                                            cx.stop_propagation();
+                                            this.begin_reply(ix, middle_reply_name.clone(), window, cx);
+                                        }
                                     }))
                                     .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &gpui_kit::MouseDownEvent, _, cx| {
                                         cx.stop_propagation();
@@ -4765,12 +4773,13 @@ impl MessagesView {
                                     }))
                                     .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                                         if e.click_count() == 2 {
-                                            this.heart(ix, cx);
+                                            this.double_click_heart(ix, cx);
                                         }
                                     }))
                                     .when(sending, |d| d.opacity(0.72))
                                     .child(bubble)
                                     .children(reaction)
+                                    .children(hover_heart)
                                     .children(reactors_list),
                             )
                             .children(after),
@@ -5017,7 +5026,7 @@ impl MessagesView {
                     p.loading_older = false;
                     p.older_retry = None;
                     p.scroll = None;
-                    p.hovered = None;
+                    p.clear_hover();
                     p.clear_menu();
                     p.picker = None;
                     p.full_picker = None;
@@ -5070,7 +5079,7 @@ impl MessagesView {
         p.pin_history = None;
         p.loading_older = false;
         p.older_retry = None;
-        p.hovered = None;
+        p.clear_hover();
         p.clear_menu();
         p.picker = None;
         p.full_picker = None;
@@ -6048,7 +6057,7 @@ impl Render for MessagesView {
                 moving = true;
             }
             if p.hovered.is_some() && p.bar.is_settled() && p.bar.value() == 0.0 {
-                p.hovered = None;
+                p.clear_hover();
             }
             if p.picker.is_some() && p.pick.is_settled() && p.pick.value() == 0.0 {
                 p.picker = None;
@@ -6204,7 +6213,7 @@ impl MessagesView {
             .flex_row()
             .when(self.split_drag.is_some(), |d| d.cursor_col_resize())
             .when(crate::classic::call::resizing(cx), |d| d.cursor_row_resize())
-            .on_mouse_move(cx.listener(move |this, e: &gpui_kit::MouseMoveEvent, window, cx| {
+            .on_mouse_move(cx.listener(move |this, e: &gpui_kit::MouseMoveEvent, _, cx| {
                 // The call panel's height handle drags here too, so the drag survives leaving the panel.
                 if crate::classic::call::resizing(cx) {
                     crate::classic::call::resize_to(e.position.y.as_f32() / zoom, e.pressed_button == Some(MouseButton::Left), cx);
@@ -6217,19 +6226,16 @@ impl MessagesView {
                         this.inbox_w = (w0 + e.position.x.as_f32() / zoom - x0).clamp(INBOX_MIN_W, max_w);
                     }
                     cx.notify();
-                } else {
-                    this.move_reply_drag(e, window, cx);
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
+                cx.listener(|this, _, _, cx| {
                     crate::classic::call::resize_to(0., false, cx);
                     if this.split_drag.take().is_some() {
                         crate::classic::settings::save_inbox_w(this.inbox_w);
                         cx.notify();
                     }
-                    this.finish_reply_drag(window, cx);
                 }),
             )
             .child(
@@ -6347,15 +6353,14 @@ mod tests {
     }
 
     #[test]
-    fn reply_drag_curve_has_deadzone_trigger_and_cap() {
-        assert_eq!(reply_drag_offset(-20.0), 0.0);
-        assert_eq!(reply_drag_offset(0.0), 0.0);
-        assert_eq!(reply_drag_offset(REPLY_DRAG_DEADZONE), 0.0);
-        assert_eq!(reply_drag_offset(REPLY_DRAG_DEADZONE + 20.0), 20.0);
-        assert_eq!(reply_drag_offset(REPLY_DRAG_DEADZONE + REPLY_DRAG_TRIGGER), REPLY_DRAG_TRIGGER);
-        let past = reply_drag_offset(REPLY_DRAG_DEADZONE + REPLY_DRAG_TRIGGER + 20.0);
-        assert!(past > REPLY_DRAG_TRIGGER && past < REPLY_DRAG_MAX);
-        assert_eq!(reply_drag_offset(500.0), REPLY_DRAG_MAX);
+    fn double_click_action_respects_like_and_unlike_settings() {
+        assert_eq!(double_click_action(None, false, true), DoubleClickAction::None);
+        assert_eq!(double_click_action(Some('❤'), false, true), DoubleClickAction::None);
+        assert_eq!(double_click_action(None, true, false), DoubleClickAction::AddHeart);
+        assert_eq!(double_click_action(Some('❤'), true, false), DoubleClickAction::None);
+        assert_eq!(double_click_action(Some('😂'), true, false), DoubleClickAction::None);
+        assert_eq!(double_click_action(Some('❤'), true, true), DoubleClickAction::Remove('❤'));
+        assert_eq!(double_click_action(Some('😂'), true, true), DoubleClickAction::Remove('😂'));
     }
 
     #[test]

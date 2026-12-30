@@ -2155,6 +2155,31 @@ impl AppView {
                     .child(buttons))
                     .children(drawer)
             })
+            .child({
+                let on = crate::classic::settings::double_click_like();
+                row("set-dbl-like", "Double-click to like", if on { "On: double-click a message to react with a heart" } else { "Off: double-clicking only selects text" }).on_click(cx.listener(move |_, _, _, cx| {
+                    crate::classic::settings::set("double_click_like", !on);
+                    cx.notify();
+                }))
+            })
+            .when(crate::classic::settings::double_click_like(), |d| {
+                let on = crate::classic::settings::double_click_unlike();
+                d.child(div().pl(px(16.)).child(
+                    row("set-dbl-unlike", "Double-click to unlike", if on { "On: double-clicking again removes your reaction" } else { "Off: double-clicking keeps your reaction" })
+                        .w(px(row_w - 16.))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            crate::classic::settings::set("double_click_unlike", !on);
+                            cx.notify();
+                        })),
+                ))
+            })
+            .child({
+                let on = crate::classic::settings::middle_click_reply();
+                row("set-mid-reply", "Middle-click to reply", if on { "On: middle-click a message to reply to it" } else { "Off" }).on_click(cx.listener(move |_, _, _, cx| {
+                    crate::classic::settings::set("middle_click_reply", !on);
+                    cx.notify();
+                }))
+            })
             .child(div().type_style(Type::Micro).text_color(t.text_tertiary).mt_4().child("APP"))
             .child({
                 let on = crate::classic::settings::tray();

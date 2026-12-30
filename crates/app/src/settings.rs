@@ -238,6 +238,42 @@ pub fn calm_feed() -> bool {
     read()["calm_feed"].as_bool().unwrap_or(false)
 }
 
+fn decode_bool(v: &serde_json::Value, key: &str, default: bool) -> bool {
+    v[key].as_bool().unwrap_or(default)
+}
+
+/// Double-clicking a message bubble likes it with ❤ (default on).
+pub fn double_click_like() -> bool {
+    decode_bool(&read(), "double_click_like", true)
+}
+
+/// Double-clicking a message you already reacted to removes your reaction (default on).
+pub fn double_click_unlike() -> bool {
+    decode_bool(&read(), "double_click_unlike", true)
+}
+
+/// Middle-clicking a message bubble enters reply mode (default on).
+pub fn middle_click_reply() -> bool {
+    decode_bool(&read(), "middle_click_reply", true)
+}
+
+#[test]
+fn message_gesture_settings_default_to_on() {
+    let empty = serde_json::json!({});
+    assert!(decode_bool(&empty, "double_click_like", true));
+    assert!(decode_bool(&empty, "double_click_unlike", true));
+    assert!(decode_bool(&empty, "middle_click_reply", true));
+
+    let saved = serde_json::json!({
+        "double_click_like": false,
+        "double_click_unlike": false,
+        "middle_click_reply": false
+    });
+    assert!(!decode_bool(&saved, "double_click_like", true));
+    assert!(!decode_bool(&saved, "double_click_unlike", true));
+    assert!(!decode_bool(&saved, "middle_click_reply", true));
+}
+
 /// Your call devices: browser device ids for "mic", "cam", "speaker" (missing: Windows' default).
 pub fn call_devices() -> serde_json::Value {
     let d = read()["call_devices"].clone();

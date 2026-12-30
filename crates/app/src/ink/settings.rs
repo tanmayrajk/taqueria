@@ -210,10 +210,46 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
         }
         Section::Messages => {
             let (caption, buttons, drawer) = crate::classic::emoji_picker::quick_reaction_settings(window, cx);
+            let dbl_like = crate::classic::settings::double_click_like();
+            let dbl_unlike = crate::classic::settings::double_click_unlike();
+            let mid_reply = crate::classic::settings::middle_click_reply();
             let mut content = vec![card(vec![row("Quick reactions", caption, buttons)])];
             if let Some(drawer) = drawer {
                 content.push(div().w_full().flex().justify_end().pt(px(8.)).child(drawer).into_any_element());
             }
+            content.push(group("Interactions"));
+            let mut gesture_rows = vec![row(
+                "Double-click to like",
+                "Double-click a message to react with a heart.",
+                switch("set-dbl-like", dbl_like, |on, _, cx| {
+                    crate::classic::settings::set("double_click_like", on);
+                    cx.refresh_windows();
+                }, window, cx),
+            )];
+            if dbl_like {
+                gesture_rows.push(
+                    div()
+                        .pl(px(20.))
+                        .child(row(
+                            "Double-click to unlike",
+                            "Double-clicking a message you reacted to removes your reaction.",
+                            switch("set-dbl-unlike", dbl_unlike, |on, _, cx| {
+                                crate::classic::settings::set("double_click_unlike", on);
+                                cx.refresh_windows();
+                            }, window, cx),
+                        ))
+                        .into_any_element(),
+                );
+            }
+            gesture_rows.push(row(
+                "Middle-click to reply",
+                "Middle-click a message bubble to start replying to it.",
+                switch("set-mid-reply", mid_reply, |on, _, cx| {
+                    crate::classic::settings::set("middle_click_reply", on);
+                    cx.refresh_windows();
+                }, window, cx),
+            ));
+            content.push(card(gesture_rows));
             content
         }
         Section::Voice => {

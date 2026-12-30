@@ -62,18 +62,24 @@ pub fn hook() -> impl IntoElement {
         |_, _, _| {},
         |_, _, window, _| {
             window.on_mouse_event(|e: &MouseDownEvent, phase, window, cx| {
-                if phase != DispatchPhase::Capture {
-                    return;
-                }
-                if AUTO.get().is_some() {
-                    // Any click ends autoscroll, and is used up doing so.
-                    stop_autoscroll(window);
-                    cx.stop_propagation();
-                } else if e.button == MouseButton::Middle {
-                    AUTO.set(Some(Auto { anchor: e.position, cursor: e.position, pressed: Instant::now(), sticky: false, last: None }));
-                    cx.stop_propagation();
-                    window.refresh();
-                    window.on_next_frame(auto_step);
+                match phase {
+                    DispatchPhase::Capture => {
+                        if AUTO.get().is_some() {
+                            // Any click ends autoscroll, and is used up doing so.
+                            stop_autoscroll(window);
+                            cx.stop_propagation();
+                        }
+                    }
+                    DispatchPhase::Bubble => {
+                        // Start autoscroll in Bubble so elements like message bubbles can claim
+                        // middle-click (e.g. reply) with cx.stop_propagation().
+                        if e.button == MouseButton::Middle && AUTO.get().is_none() {
+                            AUTO.set(Some(Auto { anchor: e.position, cursor: e.position, pressed: Instant::now(), sticky: false, last: None }));
+                            cx.stop_propagation();
+                            window.refresh();
+                            window.on_next_frame(auto_step);
+                        }
+                    }
                 }
             });
             window.on_mouse_event(|e: &MouseUpEvent, phase, window, _| {

@@ -125,10 +125,6 @@ pub trait DataSource: Send + Sync + 'static {
     fn thread_for_user(&self, _user: u64) -> Option<u64> {
         None
     }
-    /// Direct web URL for a thread (e.g. `https://www.instagram.com/direct/t/.../`).
-    fn thread_url(&self, _thread: u64) -> Option<String> {
-        None
-    }
     /// People, hashtags and places for a search-box query.
     fn search(&self, query: &str) -> SearchHits {
         SearchHits { users: self.search_users(query), ..Default::default() }

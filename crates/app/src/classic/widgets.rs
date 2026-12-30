@@ -110,20 +110,25 @@ impl Photo {
     }
 }
 
+fn photo_frame(id: ElementId, seed: u64, w: f32, h: f32, window: &mut Window, cx: &mut App) -> (Option<std::sync::Arc<gpui_kit::RenderImage>>, f32) {
+    // Drawn at zoom x display scale, so zoomed photos stay sharp and keep their crop.
+    let key = ImageKey::new(seed, w, h, window.scale_factor() * ui::zoom::zoom());
+    let image = images::get(key, cx);
+    let ready = image.is_some();
+    let fade = window.use_keyed_state(id, cx, |_, _| Animated::fade(if ready { 1.0 } else { 0.0 }, Spring::SMOOTH));
+    let (moving, opacity) = fade.update(cx, |a, _| {
+        if ready {
+            a.animate_to(1.0);
+        }
+        (a.tick(), a.value())
+    });
+    motion::drive(window, moving);
+    (image, opacity)
+}
+
 impl RenderOnce for Photo {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        // Drawn at zoom x display scale, so zoomed photos stay sharp and keep their crop.
-        let key = ImageKey::new(self.seed, self.w, self.h, window.scale_factor() * ui::zoom::zoom());
-        let image = images::get(key, cx);
-        let ready = image.is_some();
-        let fade = window.use_keyed_state(self.id.clone(), cx, |_, _| Animated::fade(if ready { 1.0 } else { 0.0 }, Spring::SMOOTH));
-        let (moving, opacity) = fade.update(cx, |a, _| {
-            if ready {
-                a.animate_to(1.0);
-            }
-            (a.tick(), a.value())
-        });
-        motion::drive(window, moving);
+        let (image, opacity) = photo_frame(self.id, self.seed, self.w, self.h, window, cx);
         let [tl, tr, br, bl] = self.radius;
         div()
             .relative()
@@ -485,6 +490,90 @@ impl Carousel {
     }
 }
 
+/// Paint the moving slide through the carousel's stationary rounded viewport. A rectangular
+/// overflow clip alone lets square pixels cover its outer corners in the middle of a transition.
+fn paint_carousel_slide(
+    window: &mut Window, viewport: gpui_kit::Bounds<Pixels>, offset: f32,
+    radii: gpui_kit::Corners<Pixels>, image: std::sync::Arc<gpui_kit::RenderImage>,
+) {
+    use gpui_kit::{Bounds, ContentMask, Corners, point, size};
+    let slide = Bounds::new(viewport.origin + point(viewport.size.width * offset, px(0.)), viewport.size);
+    let visible = viewport.intersect(&slide);
+    if visible.size.width <= px(0.) {
+        return;
+    }
+    let cover = gpui_kit::ObjectFit::Cover.get_bounds(slide, image.size(0));
+    let radii = radii.clamp_radii_for_quad_size(viewport.size);
+    if let Some(corners) = carousel_slice_corners(offset, viewport.size.width, visible.size.width, radii) {
+        let _ = window.paint_image(visible, cover, corners, image, 0, false);
+        return;
+    }
+
+    let step = px(1. / window.scale_factor());
+    let mut band = |y: Pixels, h: Pixels, left: Pixels, right: Pixels| {
+        let clip = Bounds::new(point(viewport.left() + left, y), size(viewport.size.width - left - right, h)).intersect(&visible);
+        if clip.size.width > px(0.) && clip.size.height > px(0.) {
+            window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                let _ = window.paint_image(slide, cover, Corners::default(), image.clone(), 0, false);
+            });
+        }
+    };
+    let top = radii.top_left.max(radii.top_right);
+    let bottom = radii.bottom_left.max(radii.bottom_right);
+    band(viewport.top() + top, viewport.size.height - top - bottom, px(0.), px(0.));
+    for (edge, left, right, at_top) in [(top, radii.top_left, radii.top_right, true), (bottom, radii.bottom_left, radii.bottom_right, false)] {
+        let mut depth = px(0.);
+        while depth < edge {
+            let h = step.min(edge - depth);
+            let mid = depth + h / 2.;
+            let y = if at_top { viewport.top() + depth } else { viewport.bottom() - depth - h };
+            band(y, h, rounded_corner_inset(left, mid), rounded_corner_inset(right, mid));
+            depth += h;
+        }
+    }
+}
+
+/// Sprite rounding is relative to the painted slice. Use it when the seam is safely away from
+/// either rounded edge; otherwise both slices need the same viewport arc clip.
+fn carousel_slice_corners(offset: f32, width: Pixels, visible_width: Pixels, mut radii: gpui_kit::Corners<Pixels>) -> Option<gpui_kit::Corners<Pixels>> {
+    if offset == 0. {
+        return Some(radii);
+    }
+    if visible_width.min(width - visible_width) < radii.max() * 2. {
+        return None;
+    }
+    if offset > 0. {
+        radii.top_left = px(0.);
+        radii.bottom_left = px(0.);
+    } else {
+        radii.top_right = px(0.);
+        radii.bottom_right = px(0.);
+    }
+    Some(radii)
+}
+
+#[cfg(test)]
+#[test]
+fn carousel_rounds_only_the_viewport_edges_during_a_slide() {
+    let radii = gpui_kit::Corners { top_left: px(12.), top_right: px(8.), bottom_left: px(6.), bottom_right: px(4.) };
+    assert_eq!(carousel_slice_corners(0., px(200.), px(200.), radii), Some(radii));
+    let left = carousel_slice_corners(-0.5, px(200.), px(100.), radii).unwrap();
+    assert_eq!((left.top_left, left.top_right, left.bottom_left, left.bottom_right), (px(12.), px(0.), px(6.), px(0.)));
+    let right = carousel_slice_corners(0.5, px(200.), px(100.), radii).unwrap();
+    assert_eq!((right.top_left, right.top_right, right.bottom_left, right.bottom_right), (px(0.), px(8.), px(0.), px(4.)));
+    assert!(carousel_slice_corners(-0.95, px(200.), px(10.), radii).is_none());
+    assert!(carousel_slice_corners(0.05, px(200.), px(190.), radii).is_none());
+    assert_eq!(rounded_corner_inset(px(12.), px(0.)), px(12.));
+    assert_eq!(rounded_corner_inset(px(12.), px(12.)), px(0.));
+}
+
+/// Horizontal inset into a circular corner at a given depth from its top or bottom edge.
+fn rounded_corner_inset(radius: Pixels, depth: Pixels) -> Pixels {
+    let r = radius.as_f32();
+    let remaining = (r - depth.as_f32()).max(0.);
+    px(r - (r * r - remaining * remaining).max(0.).sqrt())
+}
+
 impl RenderOnce for Carousel {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let n = self.seeds.len();
@@ -521,6 +610,20 @@ impl RenderOnce for Carousel {
         cx.default_global::<SlideNav>().at.insert(self.id.clone(), (index, n));
         motion::drive(window, moving);
         let (rect, tracker) = crate::classic::media_view::track(ElementId::NamedInteger("carousel-rect".into(), self.seeds[0]), window, cx);
+        let x = x.clamp(0., (n - 1) as f32);
+        let [tl, tr, br, bl] = r;
+        let radii = gpui_kit::Corners { top_left: tl, top_right: tr, bottom_right: br, bottom_left: bl };
+        let slides: Vec<_> = self.seeds.iter().enumerate().filter_map(|(i, &seed)| {
+            let offset = i as f32 - x;
+            if offset.abs() >= 1. {
+                return None;
+            }
+            let id = ElementId::Name(format!("{:?}-slide-{i}", self.id).into());
+            let (image, opacity) = photo_frame(id, seed, w, h, window, cx);
+            image.map(|image| gpui_kit::canvas(|_, _, _| (), move |viewport, _, window, _| {
+                paint_carousel_slide(window, viewport, offset, radii, image);
+            }).absolute().inset_0().opacity(opacity))
+        }).collect();
         let t = theme(cx);
         let arrow = |dir: i32| {
             let state = state.clone();
@@ -565,12 +668,10 @@ impl RenderOnce for Carousel {
             })
             .child(tracker)
             .child(
-                div().absolute().inset_0().overflow_hidden().children(
-                    // Only slides on screen mid-transition are drawn.
-                    self.seeds.iter().enumerate().filter(|(i, _)| (*i as f32 - x).abs() < 1.).map(|(i, &seed)| {
-                        div().absolute().top_0().left(px((i as f32 - x) * w)).child(photo(ElementId::NamedInteger("slide".into(), i as u64), seed, w, h).corners(r))
-                    }),
-                ),
+                div().absolute().inset_0().overflow_hidden()
+                    .rounded_tl(tl).rounded_tr(tr).rounded_br(br).rounded_bl(bl)
+                    .bg(t.surface4)
+                    .children(slides),
             )
             .when(index > 0, |d| d.child(arrow(-1)))
             .when(index + 1 < n, |d| d.child(arrow(1)))

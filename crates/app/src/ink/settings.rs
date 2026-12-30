@@ -162,6 +162,14 @@ pub(crate) fn page(app: &AppView, window: &mut Window, cx: &mut Context<AppView>
                             cx.refresh_windows();
                         }, window, cx),
                     ),
+                    row(
+                        "Middle-click autoscroll",
+                        "Press the scroll wheel and move the pointer to scroll.",
+                        switch("set-autoscroll", crate::classic::settings::middle_click_autoscroll(), |on, _, cx| {
+                            crate::classic::settings::set("middle_click_autoscroll", on);
+                            cx.refresh_windows();
+                        }, window, cx),
+                    ),
                 ]),
                 group("Feed"),
                 card(vec![row(

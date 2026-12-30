@@ -73,7 +73,7 @@ pub fn hook() -> impl IntoElement {
                     DispatchPhase::Bubble => {
                         // Start autoscroll in Bubble so elements like message bubbles can claim
                         // middle-click (e.g. reply) with cx.stop_propagation().
-                        if e.button == MouseButton::Middle && AUTO.get().is_none() {
+                        if e.button == MouseButton::Middle && AUTO.get().is_none() && crate::classic::settings::middle_click_autoscroll() {
                             AUTO.set(Some(Auto { anchor: e.position, cursor: e.position, pressed: Instant::now(), sticky: false, last: None }));
                             cx.stop_propagation();
                             window.refresh();

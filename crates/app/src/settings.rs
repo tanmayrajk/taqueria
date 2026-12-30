@@ -288,6 +288,11 @@ pub fn middle_click_reply() -> bool {
     decode_bool(&read(), "middle_click_reply", true)
 }
 
+/// Middle-click autoscroll anywhere in the app (default on).
+pub fn middle_click_autoscroll() -> bool {
+    decode_bool(&read(), "middle_click_autoscroll", true)
+}
+
 #[test]
 fn double_click_reaction_falls_back_to_first_toolbar_emoji() {
     let default = serde_json::json!({});
@@ -309,15 +314,18 @@ fn message_gesture_settings_default_to_on() {
     assert!(decode_bool(&empty, "double_click_like", true));
     assert!(decode_bool(&empty, "double_click_unlike", true));
     assert!(decode_bool(&empty, "middle_click_reply", true));
+    assert!(decode_bool(&empty, "middle_click_autoscroll", true));
 
     let saved = serde_json::json!({
         "double_click_like": false,
         "double_click_unlike": false,
-        "middle_click_reply": false
+        "middle_click_reply": false,
+        "middle_click_autoscroll": false
     });
     assert!(!decode_bool(&saved, "double_click_like", true));
     assert!(!decode_bool(&saved, "double_click_unlike", true));
     assert!(!decode_bool(&saved, "middle_click_reply", true));
+    assert!(!decode_bool(&saved, "middle_click_autoscroll", true));
 }
 
 /// Your call devices: browser device ids for "mic", "cam", "speaker" (missing: Windows' default).

@@ -2214,6 +2214,13 @@ impl AppView {
                 }))
             })
             .child({
+                let on = crate::classic::settings::middle_click_autoscroll();
+                row("set-autoscroll", "Middle-click autoscroll", if on { "On: press the scroll wheel and move the pointer to scroll" } else { "Off: middle-clicking doesn't enter scroll mode" }).on_click(cx.listener(move |_, _, _, cx| {
+                    crate::classic::settings::set("middle_click_autoscroll", !on);
+                    cx.notify();
+                }))
+            })
+            .child({
                 let on = crate::classic::settings::start_with_windows();
                 row("set-autostart", if cfg!(target_os = "linux") { "Start Taqueria at desktop login" } else { "Start taqueria with Windows" }, if on && cfg!(target_os = "linux") { "On: opens this interface with account actions enabled" } else if on { "On: starts hidden in the tray" } else { "Off" }).on_click(cx.listener(move |_, _, _, cx| {
                     match net::tray::set_start_with_windows(!on) {

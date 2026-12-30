@@ -84,6 +84,8 @@ pub(crate) struct Pane {
     /// Row whose quick-like heart badge is visible (after hovering for 670 ms), and its fade spring.
     pub(crate) hover_heart_row: Option<usize>,
     pub(crate) hover_heart_p: Animated<f32>,
+    /// Badges fading out on previous rows after moving to another message.
+    pub(crate) hover_heart_leaving: Vec<(usize, Animated<f32>)>,
     /// True while the pointer is directly over the quick-like heart badge.
     pub(crate) hover_heart_on: bool,
     pub(crate) hover_task: Option<Task<()>>,
@@ -159,6 +161,7 @@ impl Pane {
             hover_active: false,
             hover_heart_row: None,
             hover_heart_p: Animated::fade(0.0, Spring::SMOOTH),
+            hover_heart_leaving: Vec::new(),
             hover_heart_on: false,
             hover_task: None,
             bar: Animated::fade(0.0, Spring::SNAPPY),
@@ -195,8 +198,23 @@ impl Pane {
         self.hover_active = false;
         self.hover_heart_row = None;
         self.hover_heart_p.snap(0.0);
+        self.hover_heart_leaving.clear();
         self.hover_heart_on = false;
         self.hover_task = None;
+    }
+
+    /// Move the active quick-react badge to the fade-out list so switching rows never snaps it away.
+    pub(crate) fn retire_hover_heart(&mut self) {
+        if let Some(row) = self.hover_heart_row.take()
+            && self.hover_heart_p.value() > 0.01
+        {
+            let mut fade = std::mem::replace(&mut self.hover_heart_p, Animated::fade(0.0, Spring::SMOOTH));
+            fade.animate_to(0.0);
+            self.hover_heart_leaving.retain(|(r, _)| *r != row);
+            self.hover_heart_leaving.push((row, fade));
+        } else {
+            self.hover_heart_p.snap(0.0);
+        }
     }
 
     pub(crate) fn open_menu(&mut self, row_ix: usize, pos: Option<gpui_kit::Point<gpui_kit::Pixels>>) {
@@ -3755,7 +3773,12 @@ impl MessagesView {
         let menu_active = p.menu == Some(row_ix) && p.menu_p.target() > 0.0;
         let ma = if p.menu == Some(row_ix) { p.menu_p.value() } else { 0.0 };
         let any_picker_open = p.picker == Some(row_ix) || p.full_picker == Some(row_ix);
-        let hp = if p.hover_heart_row == Some(row_ix) { p.hover_heart_p.value().clamp(0.0, 1.0) } else { 0.0 };
+        let badge_leaving = p.hover_heart_row != Some(row_ix);
+        let hp = if !badge_leaving {
+            p.hover_heart_p.value().clamp(0.0, 1.0)
+        } else {
+            p.hover_heart_leaving.iter().find(|(r, _)| *r == row_ix).map_or(0.0, |(_, a)| a.value().clamp(0.0, 1.0))
+        };
         let hover_long = hp > 0.01;
         let actions = if menu_open { 1.0 } else if p.hovered == Some(row_ix) { p.bar.value() } else { 0.0 };
         let failed = p.failed.contains(&m.id);
@@ -4655,6 +4678,7 @@ impl MessagesView {
                         let Some(p) = this.pane.as_mut() else { return };
                         if p.hovered != Some(row_ix) {
                             p.hovered = Some(row_ix);
+                            p.retire_hover_heart();
                             p.hover_heart_on = false;
                             p.bar.snap(0.0);
                         }
@@ -4662,8 +4686,14 @@ impl MessagesView {
                         p.hover_task = None;
                         p.bar.animate_to(1.0);
                         if p.hover_heart_row != Some(row_ix) {
-                            p.hover_heart_row = Some(row_ix);
-                            p.hover_heart_p.snap(0.0);
+                            if let Some(pos) = p.hover_heart_leaving.iter().position(|(r, _)| *r == row_ix) {
+                                let (_, a) = p.hover_heart_leaving.remove(pos);
+                                p.hover_heart_row = Some(row_ix);
+                                p.hover_heart_p = a;
+                            } else {
+                                p.hover_heart_row = Some(row_ix);
+                                p.hover_heart_p.snap(0.0);
+                            }
                         }
                         p.hover_heart_p.animate_to(1.0);
                         cx.notify();
@@ -4677,42 +4707,44 @@ impl MessagesView {
             };
             let badge = div()
                 .id("hover-heart")
-                .cursor_pointer()
                 .size(px(24.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .opacity(hp)
-                .on_hover(cx.listener(move |this, h: &bool, _, cx| {
-                    let Some(p) = this.pane.as_mut() else { return };
-                    p.hover_heart_on = *h;
-                    if *h && p.hover_heart_row == Some(row_ix) {
-                        p.hover_task = None;
-                        p.hover_heart_p.animate_to(1.0);
-                        cx.notify();
-                    } else if !*h && p.hover_heart_row == Some(row_ix) && !(p.hovered == Some(row_ix) && p.hover_active) {
-                        let tid = p.thread.id;
-                        p.hover_task = Some(cx.spawn(async move |this, cx| {
-                            cx.background_executor().timer(Duration::from_millis(120)).await;
-                            let _ = this.update(cx, |v, cx| {
-                                if let Some(p) = v.pane.as_mut()
-                                    && p.thread.id == tid
-                                    && p.hover_heart_row == Some(row_ix)
-                                    && !p.hover_heart_on
-                                    && !(p.hovered == Some(row_ix) && p.hover_active)
-                                {
-                                    p.hover_heart_p.animate_to(0.0);
-                                    cx.notify();
-                                }
-                            });
-                        }));
-                    }
-                }))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.react(ix, quick_emoji, cx);
-                }))
+                .when(!badge_leaving, |d| {
+                    d.cursor_pointer()
+                        .on_hover(cx.listener(move |this, h: &bool, _, cx| {
+                            let Some(p) = this.pane.as_mut() else { return };
+                            p.hover_heart_on = *h;
+                            if *h && p.hover_heart_row == Some(row_ix) {
+                                p.hover_task = None;
+                                p.hover_heart_p.animate_to(1.0);
+                                cx.notify();
+                            } else if !*h && p.hover_heart_row == Some(row_ix) && !(p.hovered == Some(row_ix) && p.hover_active) {
+                                let tid = p.thread.id;
+                                p.hover_task = Some(cx.spawn(async move |this, cx| {
+                                    cx.background_executor().timer(Duration::from_millis(80)).await;
+                                    let _ = this.update(cx, |v, cx| {
+                                        if let Some(p) = v.pane.as_mut()
+                                            && p.thread.id == tid
+                                            && p.hover_heart_row == Some(row_ix)
+                                            && !p.hover_heart_on
+                                            && !(p.hovered == Some(row_ix) && p.hover_active)
+                                        {
+                                            p.hover_heart_p.animate_to(0.0);
+                                            cx.notify();
+                                        }
+                                    });
+                                }));
+                            }
+                        }))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.react(ix, quick_emoji, cx);
+                        }))
+                })
                 .child(
                     div()
                         .size(px(badge_size))
@@ -4757,8 +4789,7 @@ impl MessagesView {
                     let reentered = !fresh_row && !p.hover_active;
                     if fresh_row {
                         p.hovered = Some(row_ix);
-                        p.hover_heart_row = None;
-                        p.hover_heart_p.snap(0.0);
+                        p.retire_hover_heart();
                         p.hover_heart_on = false;
                         p.bar.snap(0.0);
                     }
@@ -4767,6 +4798,13 @@ impl MessagesView {
                     if p.hover_heart_row == Some(row_ix) {
                         // Returned from the overhanging badge or while fading out: ease back in.
                         p.hover_task = None;
+                        p.hover_heart_p.animate_to(1.0);
+                    } else if let Some(pos) = p.hover_heart_leaving.iter().position(|(r, _)| *r == row_ix) {
+                        // Re-entered a row whose badge was still fading out: reverse it smoothly.
+                        let (_, a) = p.hover_heart_leaving.remove(pos);
+                        p.hover_task = None;
+                        p.hover_heart_row = Some(row_ix);
+                        p.hover_heart_p = a;
                         p.hover_heart_p.animate_to(1.0);
                     } else if fresh_row || reentered || p.hover_task.is_none() {
                         let tid = p.thread.id;
@@ -4797,7 +4835,7 @@ impl MessagesView {
                         if !p.hover_heart_on {
                             let tid = p.thread.id;
                             p.hover_task = Some(cx.spawn(async move |this, cx| {
-                                cx.background_executor().timer(Duration::from_millis(120)).await;
+                                cx.background_executor().timer(Duration::from_millis(80)).await;
                                 let _ = this.update(cx, |v, cx| {
                                     if let Some(p) = v.pane.as_mut()
                                         && p.thread.id == tid
@@ -6152,6 +6190,10 @@ impl Render for MessagesView {
                 }
             }
             moving |= p.pick.tick() | p.menu_p.tick() | p.hover_heart_p.tick() | p.pill.tick() | p.down.tick();
+            for (_, a) in &mut p.hover_heart_leaving {
+                moving |= a.tick();
+            }
+            p.hover_heart_leaving.retain(|(_, a)| !(a.is_settled() && a.value() == 0.0));
             // Jump-down affordances: the pill while unread, else a circle once scrolled up over a screen.
             let last = p.rows.len().saturating_sub(1);
             let vp = p.list.viewport_bounds();

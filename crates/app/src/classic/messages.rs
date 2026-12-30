@@ -4931,7 +4931,13 @@ impl MessagesView {
                             .items_center()
                             .gap_1()
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| this.jump_down(cx)))
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.jump_down(cx);
+                            }))
                             .child(ui::icon("chevron-down", 14., t.on_accent_fill))
                             .child(div().type_style(Type::CalloutStrong).text_color(t.on_accent_fill).child(label)),
                     )
@@ -4952,7 +4958,13 @@ impl MessagesView {
                         .cursor_pointer()
                         .role(gpui_kit::Role::Button)
                         .aria_label("Jump to the newest message")
-                        .on_click(cx.listener(|this, _, _, cx| this.jump_down(cx)))
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.jump_down(cx);
+                        }))
                         .child(ui::icon("chevron-down", 18., t.text)),
                 )
             });

@@ -763,7 +763,13 @@ impl MessagesView {
                                 .hover(|s| s.bg(ink().wash3))
                                 .role(gpui_kit::Role::Button)
                                 .aria_label("Jump to the newest message")
-                                .on_click(cx.listener(|this, _, _, cx| this.jump_down(cx)))
+                                .occlude()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.jump_down(cx);
+                                }))
                                 .child(glyph("chevron-down", 18.).text_color(i.text)),
                         ),
                 )

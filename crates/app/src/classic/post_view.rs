@@ -522,8 +522,9 @@ impl Render for PostView {
         let vp = ui::zoom::viewport(window);
         // The new interface: the dialog keeps more room around it (it's a card, not a lightbox).
         let ink = ui::ink::theme::hosting();
-        let h = (vp.height - if ink { 112. } else { 64. }).clamp(320., 900.);
-        let media_w = (h * p.aspect.ratio().clamp(0.75, 1.91)).min((vp.width - if ink { 200. } else { 120. } - PANEL_W).max(240.));
+        let max_h = (vp.height - if ink { 112. } else { 64. }).clamp(320., 900.);
+        let max_w = (vp.width - if ink { 200. } else { 120. } - PANEL_W).max(240.);
+        let (media_w, h) = fit_media(p.aspect.ratio(), max_w, max_h);
         // Opened from a grid or a link: its video plays right away, like Instagram.
         // Not while closing: a video URL landing mid-close would start sound nothing stops (#9).
         if !self.autoplayed
@@ -789,14 +790,39 @@ impl Render for PostView {
     }
 }
 
+/// Size the media pane for `ratio` (width / height).
+/// Portrait media (like 9:16 reels) keeps its exact ratio so there are no vertical side bars;
+/// landscape media keeps the full dialog height (horizontal bars top/bottom are fine).
+fn fit_media(ratio: f32, max_w: f32, max_h: f32) -> (f32, f32) {
+    let r = ratio.clamp(0.5, 1.91);
+    let w = (max_h * r).min(max_w);
+    let h = if r < 1.0 { (w / r).min(max_h) } else { max_h };
+    (w, h)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::grouped;
+    use super::{fit_media, grouped};
 
     #[test]
     fn like_counts_group_by_thousands() {
         assert_eq!(grouped(7), "7");
         assert_eq!(grouped(3821), "3,821");
         assert_eq!(grouped(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn portrait_reels_keep_exact_ratio_without_side_bars() {
+        let (w, h) = fit_media(9.0 / 16.0, 1000.0, 800.0);
+        assert!((w - 450.0).abs() < 0.01);
+        assert!((h - 800.0).abs() < 0.01);
+
+        let (nw, nh) = fit_media(9.0 / 16.0, 270.0, 800.0);
+        assert!((nw - 270.0).abs() < 0.01);
+        assert!((nh - 480.0).abs() < 0.01);
+
+        let (lw, lh) = fit_media(16.0 / 9.0, 600.0, 800.0);
+        assert!((lw - 600.0).abs() < 0.01);
+        assert!((lh - 800.0).abs() < 0.01);
     }
 }

@@ -4625,7 +4625,8 @@ impl MessagesView {
         };
         let sending = mine && !failed && p.in_flight.contains(&m.id);
         let reacted = !m.reactions.is_empty();
-        let already_hearted = m.reactors.iter().zip(&m.reactions).any(|(u, e)| *u == 0 && *e == '❤');
+        let quick_emoji = crate::classic::settings::double_click_reaction();
+        let already_quick = m.reactors.iter().zip(&m.reactions).any(|(u, e)| *u == 0 && *e == quick_emoji);
         let hover_heart = (hover_long
             && !menu_open
             && !any_picker_open
@@ -4635,6 +4636,11 @@ impl MessagesView {
             && m.id <= LOCAL_IDS
             && !(mine && reacted))
             .then(|| {
+                let mark = if quick_emoji == '❤' {
+                    ui::icon(if already_quick { "heart-fill" } else { "heart" }, 13., t.heart).into_any_element()
+                } else {
+                    emoji_image(quick_emoji, 14., cx).into_any_element()
+                };
                 let badge = div()
                     .id("hover-heart")
                     .cursor_pointer()
@@ -4642,7 +4648,7 @@ impl MessagesView {
                     .rounded(radius::FULL)
                     .bg(t.surface3)
                     .border_1()
-                    .border_color(t.border_subtle)
+                    .border_color(if already_quick && quick_emoji != '❤' { t.accent } else { t.border_subtle })
                     .shadow(t.e2())
                     .flex()
                     .items_center()
@@ -4674,9 +4680,9 @@ impl MessagesView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.react(ix, '❤', cx);
+                        this.react(ix, quick_emoji, cx);
                     }))
-                    .child(ui::icon(if already_hearted { "heart-fill" } else { "heart" }, 13., t.heart));
+                    .child(mark);
                 div()
                     .absolute()
                     .right(px(-8.))

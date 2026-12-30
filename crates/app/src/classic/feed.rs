@@ -52,6 +52,7 @@ fn tray_page() -> f32 {
 }
 /// Story avatars start this far below the top of the 124 px tray.
 const TRAY_TOP: f32 = 8.;
+const STARTUP_POST_SKELETONS: usize = 3;
 
 /// The story tray, shared so other screens (DMs) can ring an avatar and open its story.
 #[derive(Default)]
@@ -204,7 +205,7 @@ impl FeedView {
             this.update(cx, |v, cx| {
                 crate::classic::data::refresh_users(cx);
                 // Keep the tray; replace the startup scaffold with posts and a paging footer.
-                v.list.splice(1..2, posts.len() + 1);
+                v.list.splice(1..1 + STARTUP_POST_SKELETONS, posts.len() + 1);
                 v.measured.set(0);
                 v.posts = posts;
                 v.loaded = true;
@@ -245,8 +246,8 @@ impl FeedView {
             cur_at: None,
             nav: None,
             top_btn: Animated::new(0.0, Spring::SNAPPY),
-            // Story tray and a full-size post scaffold until the first page arrives.
-            list: ListState::new(2, ListAlignment::Top, px(800.)),
+            // Story tray and full-size post scaffolds until the first page arrives.
+            list: ListState::new(1 + STARTUP_POST_SKELETONS, ListAlignment::Top, px(800.)),
             measured: Default::default(),
             fx: HashMap::new(),
             expanded: HashSet::new(),
@@ -502,10 +503,10 @@ impl FeedView {
                 };
                 ui::ink::feel::reveal("feed-tray-reveal", tray_key, tray_el, window, cx).into_any_element()
             }
-            _ if !self.loaded => feed_skeleton_row(column(), window, cx).into_any_element(),
+            _ if !self.loaded => feed_skeleton_row(ix, column(), window, cx).into_any_element(),
             _ if ix > self.posts.len() => {
                 self.load_more(cx);
-                feed_skeleton_row(120., window, cx).into_any_element()
+                feed_skeleton_row(0, 120., window, cx).into_any_element()
             }
             _ => {
                 // Ask for the next page a few posts before the end.
@@ -1033,17 +1034,19 @@ impl Render for FeedView {
 /// Story tray placeholder with the tray's own box (margins plus the 124 px strip).
 fn tray_skeleton(window: &mut Window, cx: &mut App) -> impl IntoElement {
     let ink = ui::ink::theme::hosting();
+    let diameter = story_ring();
+    let min_gap = 8.;
+    let count = ((column() + min_gap) / (diameter + min_gap)).floor() as u64;
     div()
-        .w(px(column() + 32.))
+        .w(px(column()))
         .mt_4()
         .mb_2()
         .h(px(124.))
         .pt(px(TRAY_TOP))
         .flex()
         .flex_row()
-        .justify_center()
-        .gap_3()
-        .children((0..5u64).map(|k| {
+        .justify_between()
+        .children((0..count).map(|k| {
             if ink {
                 ui::ink::skeleton(ElementId::NamedInteger("tray-skel".into(), k), window, cx).size(px(story_ring())).rounded(radius::FULL).into_any_element()
             } else {
@@ -1053,25 +1056,26 @@ fn tray_skeleton(window: &mut Window, cx: &mut App) -> impl IntoElement {
 }
 
 /// Full-size startup scaffold or compact paging footer.
-fn feed_skeleton_row(media_height: f32, window: &mut Window, cx: &mut App) -> impl IntoElement {
+fn feed_skeleton_row(row: usize, media_height: f32, window: &mut Window, cx: &mut App) -> impl IntoElement {
     let ink = ui::ink::theme::hosting();
+    let key = |part: &'static str| ElementId::NamedInteger(part.into(), row as u64);
     let av = if ink {
-        ui::ink::skeleton("feed-skel-av", window, cx).size(px(32.)).rounded(radius::FULL).into_any_element()
+        ui::ink::skeleton(key("feed-skel-av"), window, cx).size(px(32.)).rounded(radius::FULL).into_any_element()
     } else {
         skeleton(cx).size(px(32.)).rounded(radius::FULL).into_any_element()
     };
     let l1 = if ink {
-        ui::ink::skeleton("feed-skel-l1", window, cx).w(px(140.)).h(px(12.)).into_any_element()
+        ui::ink::skeleton(key("feed-skel-l1"), window, cx).w(px(140.)).h(px(12.)).into_any_element()
     } else {
         skeleton(cx).w(px(140.)).h(px(12.)).into_any_element()
     };
     let l2 = if ink {
-        ui::ink::skeleton("feed-skel-l2", window, cx).w(px(90.)).h(px(10.)).into_any_element()
+        ui::ink::skeleton(key("feed-skel-l2"), window, cx).w(px(90.)).h(px(10.)).into_any_element()
     } else {
         skeleton(cx).w(px(90.)).h(px(10.)).into_any_element()
     };
     let block = if ink {
-        ui::ink::skeleton("feed-skel-block", window, cx).w(px(column())).h(px(media_height)).rounded(radius::SM).into_any_element()
+        ui::ink::skeleton(key("feed-skel-block"), window, cx).w(px(column())).h(px(media_height)).rounded(radius::SM).into_any_element()
     } else {
         skeleton(cx).w(px(column())).h(px(media_height)).rounded(radius::SM).into_any_element()
     };

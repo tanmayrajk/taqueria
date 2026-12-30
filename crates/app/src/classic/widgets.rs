@@ -295,6 +295,18 @@ impl VideoView {
     }
 }
 
+/// Reuse the scaffold's pulse as a translucent scrim, so the video cover stays visible.
+pub(super) fn video_loading_pulse(id: ElementId, [tl, tr, br, bl]: [Pixels; 4], window: &mut Window, cx: &mut App) -> gpui_kit::Div {
+    ui::ink::skeleton(id, window, cx)
+        .absolute()
+        .inset_0()
+        .bg(hsla(0., 0., 0., 0.32))
+        .rounded_tl(tl)
+        .rounded_tr(tr)
+        .rounded_br(br)
+        .rounded_bl(bl)
+}
+
 impl RenderOnce for VideoView {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let (w, h, r) = (self.w, self.h, self.radius);
@@ -417,6 +429,9 @@ impl RenderOnce for VideoView {
             })
             // Keep the still underneath while the first decoded video frame fades in smoothly.
             .child(photo(ElementId::Name(format!("{}-still", self.key).into()), self.seed, w, h).corners(r))
+            .when(playing && !has_frame, |d| d.child(video_loading_pulse(
+                ElementId::Name(format!("{}-loading-pulse", self.key).into()), r, window, cx,
+            )))
             .child(
                 ui::ink::feel::crossfade(
                     ElementId::Name(format!("{}-frame-in", self.key).into()),

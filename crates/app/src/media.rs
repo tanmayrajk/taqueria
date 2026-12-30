@@ -209,6 +209,11 @@ pub fn is_playing(cx: &App, key: &str) -> bool {
     is_wanted(cx, key) || cx.try_global::<Media>().and_then(|m| m.now.as_ref()).is_some_and(|n| n.key == key && n.player.is_playing())
 }
 
+/// The selected reel is still preparing its first frame, not merely preloading offscreen.
+pub fn is_prerolling(cx: &App, key: &str) -> bool {
+    is_wanted(cx, key) && cx.try_global::<Media>().and_then(|m| m.loading.as_ref()).is_some_and(|(k, _)| k == key)
+}
+
 fn is_wanted(cx: &App, key: &str) -> bool {
     cx.try_global::<Media>().and_then(|m| m.wanted.as_deref()) == Some(key)
 }
@@ -278,11 +283,11 @@ pub fn preload(cx: &mut App, key: &str, url: &str, w: f32, h: f32) {
             }
             Err(e) => {
                 eprintln!("[media] video: {e}");
+                // Stop showing the loading state. An offscreen reel retries when selected.
+                cx.default_global::<Media>().loading = None;
                 if is_wanted(cx, &k) {
                     crate::nav::toast(cx, "Couldn't play this video", "", 3);
-                } else {
-                    // Tried again when you get to it.
-                    cx.default_global::<Media>().loading = None;
+                    cx.refresh_windows();
                 }
             }
         });

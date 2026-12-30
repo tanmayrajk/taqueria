@@ -544,6 +544,7 @@ impl Render for ReelsView {
         let volume = if muted { 0. } else { crate::classic::media::volume(cx) };
         let (pos, dur) = crate::classic::media::progress(cx, &key).unwrap_or((0, 0));
         let frame = crate::classic::media::frame(window, cx, &key);
+        let loading = frame.is_none() && crate::classic::media::is_prerolling(cx, &key);
         if !moving {
             crate::classic::media::drop_last(cx);
         }
@@ -616,6 +617,9 @@ impl Render for ReelsView {
                 card = card
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_play(cx)))
+                    .when(loading, |d| d.child(crate::classic::widgets::video_loading_pulse(
+                        ElementId::NamedInteger("reel-loading-pulse".into(), q.id), [corners; 4], window, cx,
+                    )))
                     .when(!playing, |d| {
                         d.child(div().absolute().inset_0().flex().items_center().justify_center().child(div().size(px(64.)).rounded(radius::FULL).bg(gpui_kit::hsla(0., 0., 0., 0.4)).flex().items_center().justify_center().child(icon("play", 30., white))))
                     })
